@@ -3,11 +3,11 @@ import torch.nn.functional as F
 
 
 def loss_style(config, model, out):
-    pred       = out["pred"]
+    pred       = out["pred"]    # v_t_hat predicted
     latent     = out["latent"]
     noise      = out["noise"]
     timesteps  = out["timesteps"]
-    velocity   = model.scheduler.get_velocity(latent, noise, timesteps).detach()
+    velocity   = model.scheduler.get_velocity(latent, noise, timesteps).detach() # velocity (v_t) = sqrt_alpha_prod * noise - sqrt_one_minus_alpha_prod * sample
     return F.mse_loss(pred, velocity)
 
 

@@ -1,3 +1,7 @@
+# STYLE_SALAD_EPOCH_EVAL_V1
+from style_salad.training.epoch_eval import prepare_epoch_evaluator
+# STYLE_SALAD_VALIDATION_V2
+from style_salad.training.validation import prepare_validation, run_validation_epoch
 import argparse
 import os
 import random
@@ -23,7 +27,7 @@ from style_salad.data.dataset import DATASET_REGISTRY
 from style_salad.data.sampler import SAMPLER_REGISTRY
 from style_salad.models.t2sm import Text2StylizedMotion
 from style_salad.losses.losses import LOSS_REGISTRY
-
+from style_salad.utils.loss_debug import print_forward_once, print_loss_once
 
 def set_seed(seed):
     random.seed(seed)
@@ -89,8 +93,9 @@ def main():
 
     # Dataloader (custom sampler)
     sampler_cfg = config['sampler']
-    sampler = SAMPLER_REGISTRY[sampler_cfg['class']](sampler_cfg, dataset)
-    dataloader = DataLoader(dataset, batch_sampler=sampler)
+    dataset, sampler, dataloader, validation_state = prepare_validation(
+        config, dataset, SAMPLER_REGISTRY[sampler_cfg['class']]
+    )
 
     # t-SNE
     label_to_name_dict = dict(dataset.idx_to_style)
@@ -131,7 +136,7 @@ def main():
             motions, num_frames, style_idxs = motions.to(device), num_frames.to(device), style_idxs.to(device)
 
             with torch.cuda.amp.autocast(enabled=amp_enabled, dtype=amp_dtype):
-                out = model(captions, motions, num_frames, style_idxs)
+                out = model(captions, motions, num_frames, style_idxs) #
                 losses = {}
                 losses_denoiser = {}
                 for name, fn in loss_fns.items():
@@ -168,109 +173,166 @@ def main():
 
     # Training
     model.train()
-    for epoch in range(1, config['epochs'] + 1):
-        losses_scaled_sum = defaultdict(float)
-        losses_norm_sum   = defaultdict(float)
-        losses_raw_sum    = defaultdict(float)
+    def _validation_losses(model, out, captions, motions, num_frames, style_idxs):
+        # Exact copy of this trainer's loss block: same functions, scales and weights.
+        losses = {}
+        losses_denoiser = {}
+        for name, fn in loss_fns.items():
+            spec = loss_cfg[name]
+            raw = fn(spec, model, out)
+            norm = raw / scales[name]
+            scaled = spec["weight"] * norm
 
-        pbar = tqdm(
-            dataloader,
-            total=len(dataloader),
-            desc=f"[Train] Epoch {epoch}"
-        )
+            if "cycle" in name:
+                losses_denoiser[name] = (scaled, norm, raw)
+            else:
+                losses[name] = (scaled, norm, raw)
+        all_losses = {**losses, **losses_denoiser}
+        return all_losses
 
-        batch_idx = -1
-        for batch_idx, batch in enumerate(pbar):
-            captions, motions, num_frames, style_idxs = batch
-            motions = motions.to(device)
-            num_frames = num_frames.to(device)
-            style_idxs = style_idxs.to(device)
-            optimizer.zero_grad(set_to_none=True)
+    epoch_evaluator = prepare_epoch_evaluator(config, validation_state, model, device)
+    try:
+        for epoch in range(1, config['epochs'] + 1):
+            losses_scaled_sum = defaultdict(float)
+            losses_norm_sum   = defaultdict(float)
+            losses_raw_sum    = defaultdict(float)
 
-            with torch.cuda.amp.autocast(enabled=amp_enabled, dtype=amp_dtype):
-                out = model(captions, motions, num_frames, style_idxs)
-                losses = {}
-                losses_denoiser = {}
-                for name, fn in loss_fns.items():
-                    spec = loss_cfg[name]
-                    raw = fn(spec, model, out)
-                    norm = raw / scales[name]
-                    scaled = spec["weight"] * norm
-
-                    if "cycle" in name:
-                        losses_denoiser[name] = (scaled, norm, raw)
-                    else:
-                        losses[name] = (scaled, norm, raw)
-
-                total_loss = torch.zeros((), device=device)
-
-                for _, (scaled, _, _) in losses.items():
-                    total_loss += scaled
-
-            total_loss.backward()
-            optimizer.step()
-            pbar.set_postfix(loss=float(total_loss.item()))
-
-            all_losses = {}
-            all_losses.update(losses)
-            all_losses.update(losses_denoiser)
-
-            for name, (scaled, norm, raw) in all_losses.items():
-                losses_scaled_sum[name] += scaled.item()
-                losses_norm_sum[name]   += norm.item()
-                losses_raw_sum[name]    += raw.item()
-
-        num_batches = max(batch_idx + 1, 1)
-        train_total_scaled = sum(losses_scaled_sum.values()) / num_batches
-        train_total_norm   = sum(losses_norm_sum.values()) / num_batches
-        train_total_raw    = sum(losses_raw_sum.values()) / num_batches
-
-        if writer is not None:
-            writer.add_scalar("Train/Raw/Total", train_total_raw, epoch)
-            writer.add_scalar("Train/Norm/Total", train_total_norm, epoch)
-            writer.add_scalar("Train/Scaled/Total", train_total_scaled, epoch)
-
-            for name in losses_scaled_sum.keys():
-                writer.add_scalar(f"Train/Raw/{name}",    losses_raw_sum[name]    / num_batches, epoch)
-                writer.add_scalar(f"Train/Norm/{name}",   losses_norm_sum[name]   / num_batches, epoch)
-                writer.add_scalar(f"Train/Scaled/{name}", losses_scaled_sum[name] / num_batches, epoch)
-
-        print(
-            f"Epoch {epoch} | "
-            f"Train scaled: {train_total_scaled:.4f} | "
-            f"Train norm: {train_total_norm:.4f} | "
-            f"Train raw: {train_total_raw:.4f}"
-        )
-
-        trainable = {n for n, p in model.named_parameters() if p.requires_grad}
-        sd = model.state_dict()
-        sd_trainable = {k: v for k, v in sd.items() if k in trainable}
-
-        os.makedirs(config["checkpoint_dir"], exist_ok=True)
-        torch.save(sd_trainable, os.path.join(config["checkpoint_dir"], "latest.ckpt"))
-
-        save_every = config.get("save_every", 10)
-        if save_every and (epoch % save_every == 0):
-            torch.save(
-                sd_trainable,
-                os.path.join(config["checkpoint_dir"], f"epoch_{epoch:04d}.ckpt")
+            pbar = tqdm(
+                dataloader,
+                total=len(dataloader),
+                desc=f"[Train] Epoch {epoch}"
             )
 
-        if tsne_every > 0 and epoch % tsne_every == 0:
-            plot_tsne(
-                model=model,
-                loader=dataloader,
-                device=device,
-                epoch=epoch,
-                title="train",
-                result_dir=config["result_dir"],
-                label_to_name_dict=label_to_name_dict,
-                max_samples=tsne_max_samples,
-                writer=writer,
+            batch_idx = -1
+            for batch_idx, batch in enumerate(pbar):
+                captions, motions, num_frames, style_idxs = batch
+                motions = motions.to(device)
+                num_frames = num_frames.to(device)
+                style_idxs = style_idxs.to(device)
+                optimizer.zero_grad(set_to_none=True)
+
+                with torch.cuda.amp.autocast(enabled=amp_enabled, dtype=amp_dtype):
+                    out = model(captions, motions, num_frames, style_idxs)
+
+                    # n = 4
+                    # print("### captions:", captions[:n])
+                    # print("### motions shape:", motions.shape) # batch_size, max_frames, movement/npy
+                    # print("### motion:", motions[0, 10, 100]) # 0: first motion in dataset, 10: all 263 values for frame 10, 100: exact value for the movement 
+                    # print("### num_frames:", num_frames[:n*2])
+                    # print("### style_idxs:", style_idxs[:n*3])
+
+                    # latent = out["latent"].detach().float()
+                    # print("### latent shape:", latent.shape) # 256 batches, 196/4=49 temporal positions reduced by encoder, (same for 263 -> 7 and 263 ->  32)
+
+
+                    losses = {}
+                    losses_denoiser = {}
+                    for name, fn in loss_fns.items():
+                        spec = loss_cfg[name]
+                        raw = fn(spec, model, out)
+                        norm = raw / scales[name]
+                        scaled = spec["weight"] * norm
+
+                        if "cycle" in name:
+                            losses_denoiser[name] = (scaled, norm, raw)
+                        else:
+                            losses[name] = (scaled, norm, raw)
+
+                    total_loss = torch.zeros((), device=device) #print
+                
+                    for _, (scaled, _, _) in losses.items():
+                        total_loss += scaled
+
+                total_loss.backward()
+                optimizer.step()
+                pbar.set_postfix(loss=float(total_loss.item()))
+
+                all_losses = {}
+                all_losses.update(losses)
+                all_losses.update(losses_denoiser)
+
+                for name, (scaled, norm, raw) in all_losses.items():
+                    losses_scaled_sum[name] += scaled.item()
+                    losses_norm_sum[name]   += norm.item()
+                    losses_raw_sum[name]    += raw.item()
+
+            num_batches = max(batch_idx + 1, 1)
+            train_total_scaled = sum(losses_scaled_sum[name] for name in losses) / num_batches
+            train_total_norm = sum(losses_norm_sum[name] for name in losses) / num_batches
+            train_total_raw = sum(losses_raw_sum[name] for name in losses) / num_batches
+
+            if writer is not None:
+                writer.add_scalar("Train/Raw/Total", train_total_raw, epoch)
+                writer.add_scalar("Train/Norm/Total", train_total_norm, epoch)
+                writer.add_scalar("Train/Scaled/Total", train_total_scaled, epoch)
+
+                for name in losses_scaled_sum.keys():
+                    writer.add_scalar(f"Train/Raw/{name}",    losses_raw_sum[name]    / num_batches, epoch)
+                    writer.add_scalar(f"Train/Norm/{name}",   losses_norm_sum[name]   / num_batches, epoch)
+                    writer.add_scalar(f"Train/Scaled/{name}", losses_scaled_sum[name] / num_batches, epoch)
+
+            print(
+                f"Epoch {epoch} | "
+                f"Train scaled: {train_total_scaled:.4f} | "
+                f"Train norm: {train_total_norm:.4f} | "
+                f"Train raw: {train_total_raw:.4f}"
             )
 
-    if writer is not None:
-        writer.close()
+            if validation_state is not None:
+                run_validation_epoch(
+                    model=model, state=validation_state, compute_losses=_validation_losses,
+                    device=device, epoch=epoch, writer=writer,
+                    amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+                    objective_names=tuple(losses),
+                    train_values={
+                        "Total": (train_total_scaled, train_total_norm, train_total_raw),
+                        **{
+                            name: (
+                                losses_scaled_sum[name] / num_batches,
+                                losses_norm_sum[name] / num_batches,
+                                losses_raw_sum[name] / num_batches,
+                            )
+                            for name in losses_scaled_sum
+                        },
+                    },
+                )
+
+            trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+            sd = model.state_dict()
+            sd_trainable = {k: v for k, v in sd.items() if k in trainable}
+
+            os.makedirs(config["checkpoint_dir"], exist_ok=True)
+            torch.save(sd_trainable, os.path.join(config["checkpoint_dir"], "latest.ckpt"))
+
+            save_every = config.get("save_every", 10)
+            if save_every and (epoch % save_every == 0):
+                torch.save(
+                    sd_trainable,
+                    os.path.join(config["checkpoint_dir"], f"epoch_{epoch:04d}.ckpt")
+                )
+
+            if tsne_every > 0 and epoch % tsne_every == 0:
+                plot_tsne(
+                    model=model,
+                    loader=dataloader,
+                    device=device,
+                    epoch=epoch,
+                    title="train",
+                    result_dir=config["result_dir"],
+                    label_to_name_dict=label_to_name_dict,
+                    max_samples=tsne_max_samples,
+                    writer=writer,
+                )
+
+            if epoch_evaluator is not None:
+                epoch_evaluator.run_epoch(model, epoch, writer)
+    finally:
+        try:
+            if epoch_evaluator is not None:
+                epoch_evaluator.save_curves(writer)
+        finally:
+            if writer is not None:
+                writer.close()
 
 
 if __name__ == "__main__":

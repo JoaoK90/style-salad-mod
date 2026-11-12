@@ -39,6 +39,7 @@ class Text2StylizedMotion(nn.Module):
             prediction_type=self.opt.prediction_type,
             clip_sample=False,
         )
+        print("### Timesteps availables:", self.opt.num_train_timesteps)
 
         self.register_buffer("style_text_features", torch.empty(0), persistent=False)
         self.register_buffer("style_affinity", torch.empty(0), persistent=False)
@@ -140,7 +141,7 @@ class Text2StylizedMotion(nn.Module):
         text = ["" if np.random.rand() < self.config["text_drop"] else t for t in text]
         latent, len_mask = self._encode_motion_latent(motion, num_frames)
         style = self._extract_style_embedding(latent, len_mask)
-
+        # latent = z0 target (gt)
         swap_idx = torch.arange(style.size(0), device=style.device) ^ 1
         style_swapped = style[swap_idx]
 
@@ -152,22 +153,22 @@ class Text2StylizedMotion(nn.Module):
             dtype=torch.long,
         )
 
-        noise = torch.randn_like(latent)
+        noise = torch.randn_like(latent) # ε
         noise = noise * len_mask[..., None, None].float()
-        noisy_latent = self.scheduler.add_noise(latent, noise, timesteps)
+        noisy_latent = self.scheduler.add_noise(latent, noise, timesteps) # z_t
 
-        pred, _ = self.denoiser(
-            noisy_latent,
-            timesteps,
-            text,
+        pred, _ = self.denoiser( # pred = v_t_hat  //  self.denoiser = v_0
+            noisy_latent,   # z_t
+            timesteps,      # t
+            text,           # c
             len_mask,
             style=style_swapped,
         )
         pred = pred * len_mask[..., None, None].float()
 
-        pred_x0 = self._recover_x0_from_v(
+        pred_x0 = self._recover_x0_from_v( # eq. 4
             noisy_latent,
-            pred,
+            pred,           # v_t_hat
             timesteps,
         )
         pred_x0 = pred_x0 * len_mask[..., None, None].float()
@@ -373,6 +374,7 @@ class Text2StylizedMotion(nn.Module):
             token_pos=token_pos_cat,
             style_mask=style_mask,
         )
+        # print("### pred_all shape:", pred_all.shape) 
         pred_uncond, pred_text, pred_style = pred_all.chunk(3, dim=0)
         return pred_uncond + text_weight * (pred_text - pred_uncond) + style_weight * (pred_style - pred_text)
 

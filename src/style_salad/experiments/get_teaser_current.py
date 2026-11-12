@@ -12,7 +12,7 @@ import yaml
 from style_salad.data.dataset import Dataset100STYLE
 from style_salad.models.t2sm import Text2StylizedMotion
 from style_salad.utils.motion import recover_from_ric
-from mld.data.humanml.utils.plot_script import plot_3d_motion
+from style_salad.utils.render_world_floor import plot_3d_motion
 
 
 def set_seed(seed=42):

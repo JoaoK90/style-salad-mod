@@ -441,6 +441,10 @@ def main():
     config = load_config()
 
     set_seed(config["random_seed"])
+    if config.get("eval_set") == "training":
+        from style_salad.evaluation.training_eval import evaluate_training_set
+        evaluate_training_set(config)
+        return
     evaluator = SmoodiEval(config)
     evaluator.evaluate()
     metrics = evaluator.compute_metrics()
