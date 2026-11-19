@@ -1,0 +1,18 @@
+{
+  "base_commit": "4faebb83ccda8630e27fbe2189aed1928f4623a0",
+  "runtime_paths": [
+    "README.md",
+    "docs/LOSS_CONDITIONAL.md",
+    "src/style_salad/evaluation/evaluate.py",
+    "src/style_salad/experiments/get_teaser_current.py",
+    "src/style_salad/losses/losses.py",
+    "src/style_salad/models/t2sm.py",
+    "src/style_salad/models/tradeoff.py",
+    "src/style_salad/training/conditional.py",
+    "tests/test_loss_conditional.py"
+  ],
+  "compatible_variants": [
+    "GitHub commit 4faebb83ccda8630e27fbe2189aed1928f4623a0",
+    "VM files uploaded by user on 2026-11-12"
+  ]
+}

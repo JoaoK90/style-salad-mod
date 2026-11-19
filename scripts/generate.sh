@@ -15,7 +15,7 @@ trap 'rm -f "${BVH_RUN_LOG}"' EXIT
 # End of new section
 
 python -m style_salad.cli.generate \
-  --config "${CONFIG:-configs/hti_train_val.yaml}" \
+  --config "${CONFIG:-configs/hti_loss_conditional.yaml}" \
   --ref_motion_id "${REF_MOTION_ID:-031871}" \
   --caption "${CAPTION:-a person walks forward}" \
   --num_samples "${NUM_SAMPLES:-2}" \

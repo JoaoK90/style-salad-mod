@@ -161,6 +161,11 @@ style-salad-train --config configs/ours.yaml
 Training requires a CUDA-capable GPU. It writes checkpoints to
 `checkpoints/t2sm/ours/` and logs/plots under `outputs/ours/` and `artifacts/`.
 
+For the experimental learned style/content preference (`alpha`), see
+[loss-conditional training](docs/LOSS_CONDITIONAL.md). It adds two auxiliary
+objectives and an opt-in preference conditioner; baseline configurations remain
+available.
+
 ## Acknowledgements
 
 This repository vendors a minimal subset of SALAD and MLD/SMooDi utility code

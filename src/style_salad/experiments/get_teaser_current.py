@@ -11,6 +11,7 @@ import yaml
 
 from style_salad.data.dataset import Dataset100STYLE
 from style_salad.models.t2sm import Text2StylizedMotion
+from style_salad.models.tradeoff import load_adaptation_state
 from style_salad.utils.motion import recover_from_ric
 from style_salad.utils.render_world_floor import plot_3d_motion
 
@@ -46,6 +47,8 @@ def load_config():
     parser.add_argument("--text_weight", type=float, default=None, help="Override classifier-free text guidance weight.")
     parser.add_argument("--style_weight", type=float, default=None, help="Override classifier-free style guidance weight. Use 0 for text-only.")
     parser.add_argument("--style_guidance", type=float, default=None, help="Override gradient style guidance. Use 0 for text-only.")
+    parser.add_argument("--alpha", type=float, default=None, help="Learned style/content preference in [0, 1]; requires a conditional checkpoint.")
+    parser.add_argument("--checkpoint_path", type=str, default=None, help="Exact adaptation checkpoint path.")
     parser.add_argument("--num_inference_steps", type=int, default=50, help="Reverse diffusion steps for sampling.")
     parser.add_argument("--output_tag", type=str, default=None, help="Optional folder tag inserted under the run result folder.")
     parser.add_argument("--output_dir", type=str, default=None, help="Exact output directory for this run. Overrides the default folder layout.")
@@ -74,6 +77,12 @@ def load_config():
         value = getattr(args, key)
         if value is not None:
             model_cfg[key] = float(value)
+    if args.alpha is not None:
+        if not model_cfg.get("loss_conditional", {}).get("enabled", False):
+            raise ValueError("--alpha needs a config with model.loss_conditional.enabled: true.")
+        model_cfg["loss_conditional"]["inference_alpha"] = args.alpha
+    if args.checkpoint_path is not None:
+        config["checkpoint_path"] = args.checkpoint_path
 
     config["_cli"] = {
         "ref_motion_id": str(args.ref_motion_id),
@@ -95,7 +104,7 @@ def load_model(config, device):
         ckpt_path = os.path.join(config["checkpoint_dir"], config.get("checkpoint_name", "latest.ckpt"))
     if not os.path.isfile(ckpt_path):
         raise FileNotFoundError(f"Missing Style-SALAD checkpoint: {ckpt_path}")
-    model.load_state_dict(torch.load(ckpt_path, map_location=device), strict=False)
+    load_adaptation_state(model, torch.load(ckpt_path, map_location=device, weights_only=True))
     model.eval()
     return model
 
@@ -157,6 +166,8 @@ def build_output_dir(config, caption):
         tag_parts.append(fmt_tag("w", style_weight))
     if style_guidance is not None:
         tag_parts.append(fmt_tag("g", style_guidance))
+    if config["model"].get("loss_conditional", {}).get("enabled", False):
+        tag_parts.append(fmt_tag("a", config["model"]["loss_conditional"].get("inference_alpha", 0.5)))
 
     style_tag = "_".join(tag_parts) if tag_parts else "default"
     parts = [config["result_dir"]]
@@ -262,6 +273,7 @@ def main():
         "text_weight": float(config["model"].get("text_weight", 0.0)),
         "style_weight": float(config["model"].get("style_weight", 0.0)),
         "style_guidance": float(config["model"].get("style_guidance", 0.0)),
+        "alpha": config["model"].get("loss_conditional", {}).get("inference_alpha"),
         "checkpoint": config.get("checkpoint_path") or os.path.join(config["checkpoint_dir"], config.get("checkpoint_name", "latest.ckpt")),
         "output_dir": output_dir,
     }

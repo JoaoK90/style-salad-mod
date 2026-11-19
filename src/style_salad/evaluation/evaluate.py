@@ -170,9 +170,8 @@ class SmoodiEval():
             ckpt_path = pjoin(config["checkpoint_dir"], config.get("checkpoint_name", "latest.ckpt"))
         if not os.path.isfile(ckpt_path):
             raise FileNotFoundError(f"Missing Style-SALAD checkpoint: {ckpt_path}")
-        self.model.load_state_dict(
-            torch.load(ckpt_path, map_location=self.device, weights_only=True), strict=False
-        )
+        from style_salad.models.tradeoff import load_adaptation_state
+        load_adaptation_state(self.model, torch.load(ckpt_path, map_location=self.device, weights_only=True))
         self.model.eval()
         for p in self.model.parameters():
             p.requires_grad = False
@@ -355,6 +354,8 @@ class SmoodiEval():
 def load_config():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=str, required=True, help='Path to config file (YAML)')
+    parser.add_argument('--alpha', type=float, default=None,
+                        help='Learned style/content preference for a conditional checkpoint')
     parser.add_argument('--style_weight', type=float, default=None,
                         help='Override config.model.style_weight at runtime')
     parser.add_argument('--style_guidance', type=float, default=None,
@@ -392,6 +393,12 @@ def load_config():
     config["run_name"]       = run_name
     config["result_dir"]     = os.path.join(config["result_dir"], run_name)
     config["checkpoint_dir"] = os.path.join(config["checkpoint_dir"], run_name)
+
+    if args.alpha is not None:
+        conditional_cfg = config["model"].get("loss_conditional", {})
+        if not conditional_cfg.get("enabled", False):
+            raise ValueError("--alpha requires model.loss_conditional.enabled: true.")
+        conditional_cfg["inference_alpha"] = args.alpha
 
     if args.style_weight is not None:
         if "model" not in config or not isinstance(config["model"], dict):
@@ -470,11 +477,15 @@ def main():
 
     csv_dir  = config.get("evaluation_dir", "./artifacts/evaluation")
     csv_name = config.get("csv_name", "metrics.csv")
+    if config["model"].get("loss_conditional", {}).get("enabled", False):
+        # Avoid mixing a new schema into the default legacy metrics CSV.
+        row["alpha"] = config["model"]["loss_conditional"].get("inference_alpha", 0.5)
+        if csv_name == "metrics.csv":
+            csv_name = f"metrics_alpha_{row['alpha']:g}.csv"
     csv_file = os.path.join(csv_dir, csv_name)
     os.makedirs(csv_dir, exist_ok=True)
     exists = os.path.isfile(csv_file)
-
-    fieldnames = ["run", "style_weight", "style_guidance"] + list(metrics.keys())
+    fieldnames = ["run", "style_weight", "style_guidance"] + (["alpha"] if "alpha" in row else []) + list(metrics.keys())
 
     with open(csv_file, "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)

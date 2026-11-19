@@ -1,4 +1,5 @@
 from typing import Any, Dict, Optional
+from copy import deepcopy
 
 import numpy as np
 import torch
@@ -10,6 +11,7 @@ from tqdm import tqdm
 
 from style_salad.models.denoiser import DENOISER_REGISTRY
 from style_salad.models.style import STYLE_REGISTRY
+from style_salad.models.tradeoff import TradeoffConditioner, masked_latent_mse
 from salad.models.vae.model import VAE
 from salad.utils.get_opt import get_opt
 from style_salad.utils.motion import recover_from_ric, recover_root_rot_pos
@@ -31,6 +33,14 @@ class Text2StylizedMotion(nn.Module):
         self.style_encoder = STYLE_REGISTRY[style_encoder_class](style_encoder_cfg).to(self.device)
         self.denoiser = load_denoiser(config["denoiser"], self.opt, self.vae_opt.latent_dim).to(self.device)
 
+        conditional_cfg = config.get("loss_conditional", {})
+        self.tradeoff_conditioner = None
+        self.style_teacher = None
+        if conditional_cfg.get("enabled", False):
+            self.tradeoff_conditioner = TradeoffConditioner(
+                int(style_encoder_cfg["style_dim"]), conditional_cfg
+            ).to(self.device)
+
         self.scheduler = DDIMScheduler(
             num_train_timesteps=self.opt.num_train_timesteps,
             beta_start=self.opt.beta_start,
@@ -46,6 +56,28 @@ class Text2StylizedMotion(nn.Module):
         self.register_buffer("motion_mean", torch.empty(0), persistent=False)
         self.register_buffer("motion_std", torch.empty(0), persistent=False)
         self.last_debug_info: Dict[str, Any] = {}
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.tradeoff_conditioner is not None:
+            # Gradients still traverse the student denoiser. eval() only disables
+            # dropout, making its shared, frozen text-only teacher stationary.
+            self.vae.eval()
+            self.denoiser.eval()
+        if self.style_teacher is not None:
+            self.style_teacher.eval()
+        return self
+
+    def initialize_style_teacher(self):
+        """Call only AFTER loading an already trained Style-SALAD checkpoint."""
+        if self.tradeoff_conditioner is None:
+            raise ValueError("The style teacher requires loss-conditional mode.")
+        # style=None must select a completely frozen base denoiser.
+        unexpected = [name for name, p in self.denoiser.named_parameters()
+                      if p.requires_grad and "lora" not in name]
+        if unexpected:
+            raise ValueError(f"Content teacher contains trainable base weights: {unexpected[:4]}")
+        self.style_teacher = deepcopy(self.style_encoder).requires_grad_(False).eval()
 
     @torch.no_grad()
     def set_style_text_prior(self, style_names):
@@ -137,13 +169,31 @@ class Text2StylizedMotion(nn.Module):
         decoded_motion = self.vae.decode(x0_hat)
         return decoded_motion * motion_len_mask[..., None].float()
 
-    def forward(self, text, motion, num_frames, style_label):
-        text = ["" if np.random.rand() < self.config["text_drop"] else t for t in text]
+    def forward(self, text, motion, num_frames, style_label, alpha=None):
+        conditional = self.tradeoff_conditioner is not None
+        if alpha is not None and not conditional:
+            raise ValueError("alpha requires model.loss_conditional.enabled: true.")
+        if conditional and self.style_teacher is None:
+            raise RuntimeError("Load a pretrained checkpoint and initialize_style_teacher() before forward().")
+        # Keep legacy behavior outside the opt-in experiment. Conditional validation
+        # uses full captions and eval_alpha, rather than resampling a preference.
+        if self.training or not conditional:
+            text = ["" if np.random.rand() < self.config["text_drop"] else t for t in text]
         latent, len_mask = self._encode_motion_latent(motion, num_frames)
         style = self._extract_style_embedding(latent, len_mask)
         # latent = z0 target (gt)
+
+        if conditional and (style.size(0) % 2 or style.size(0) < 2):
+            raise ValueError("Conditional training needs even, style-paired batches.")
         swap_idx = torch.arange(style.size(0), device=style.device) ^ 1
         style_swapped = style[swap_idx]
+        if conditional:
+            if not torch.equal(style_label, style_label[swap_idx]):
+                raise ValueError("Adjacent samples must have the same style label (samples_per_style: 4).")
+            alpha = self.tradeoff_conditioner.resolve(
+                latent.shape[0], latent.device, value=alpha, training=self.training
+            )
+            style_swapped = self.tradeoff_conditioner(style_swapped, alpha)
 
         timesteps = torch.randint(
             0,
@@ -173,7 +223,7 @@ class Text2StylizedMotion(nn.Module):
         )
         pred_x0 = pred_x0 * len_mask[..., None, None].float()
 
-        return {
+        out = {
             "pred": pred,
             "pred_x0": pred_x0,
             "latent": latent,
@@ -183,6 +233,26 @@ class Text2StylizedMotion(nn.Module):
             "style_idx": style_label,
             "len_mask": len_mask,
         }
+        if conditional:
+            with torch.no_grad():
+                target_style = F.normalize(
+                    self.style_teacher(latent[swap_idx], len_mask[swap_idx]).float(), dim=1
+                )
+                # style=None bypasses ALL HyperLoRA branches and the preference
+                # conditioner. No extra denoiser copy is needed.
+                self.denoiser.eval()
+                base_pred, _ = self.denoiser(noisy_latent, timesteps, text, len_mask, style=None)
+                content_target = self._recover_x0_from_v(noisy_latent, base_pred, timesteps)
+            # Frozen parameters, but NO no_grad/detach here: this branch must
+            # propagate gradients through pred_x0 into the student denoiser.
+            predicted_style = F.normalize(self.style_teacher(pred_x0, len_mask).float(), dim=1)
+            out.update({
+                "alpha": alpha,
+                "conditional_style_error": 1.0 - (predicted_style * target_style).sum(dim=1),
+                "conditional_content_error": masked_latent_mse(pred_x0, content_target, len_mask),
+                "content_valid": torch.tensor([bool(t.strip()) for t in text], device=latent.device),
+            })
+        return out
 
     @torch.no_grad()
     def style(self, batch):
@@ -212,6 +282,7 @@ class Text2StylizedMotion(nn.Module):
             lengths=lengths,
             style_lengths=style_lengths,
             num_inference_steps=int(guidance.get("num_inference_steps", 50)),
+            alpha=guidance.get("alpha"),
         )
         if init_motion is not None:
             if init_lengths is None:
@@ -254,6 +325,7 @@ class Text2StylizedMotion(nn.Module):
             lengths=lengths,
             style_lengths=style_lengths,
             num_inference_steps=num_inference_steps,
+            alpha=guidance.get("alpha"),
         )
 
         z = torch.randn(ctx["z_shape"], device=self.device, dtype=torch.float32)
@@ -303,7 +375,7 @@ class Text2StylizedMotion(nn.Module):
             "step_trajectory_losses": rollout_debug.get("step_trajectory_losses", []) if record_step_losses else [],
         }
 
-    def _prepare_sampling_context(self, motion, text, lengths, style_lengths, num_inference_steps=50):
+    def _prepare_sampling_context(self, motion, text, lengths, style_lengths, num_inference_steps=50, alpha=None):
         motion = motion.to(self.device)
         lengths = lengths.to(self.device)
         style_lengths = style_lengths.to(self.device)
@@ -325,12 +397,22 @@ class Text2StylizedMotion(nn.Module):
             text_word_emb, text_ca_mask, text_token_pos = self.denoiser.clip_model.encode_text(text)
             text_word_emb = self.denoiser.word_emb(text_word_emb)
 
+            conditioned_style = style
+            if self.tradeoff_conditioner is not None:
+                value = self.tradeoff_conditioner.inference_alpha if alpha is None else alpha
+                alpha = self.tradeoff_conditioner.resolve(B, self.device, value=value)
+                conditioned_style = self.tradeoff_conditioner(style, alpha)
+            elif alpha is not None:
+                raise ValueError("alpha requires model.loss_conditional.enabled: true.")
+
         return {
             "batch_size": B,
             "lengths": lengths,
             "len_mask": len_mask,
             "motion_len_mask": motion_len_mask,
             "style": style.detach(),
+            "conditioned_style": conditioned_style.detach(),
+            "alpha": alpha,
             "timesteps": timesteps,
             "z_shape": (B, lengths.max() // 4, 7, self.vae_opt.latent_dim),
             "uncond_word_emb": uncond_word_emb,
@@ -344,7 +426,7 @@ class Text2StylizedMotion(nn.Module):
     def _predict_v_with_scales(self, z, timestep, ctx, text_weight=None, style_weight=None):
         B = ctx["batch_size"]
         len_mask = ctx["len_mask"]
-        style = ctx["style"]
+        style = ctx.get("conditioned_style", ctx["style"])
         text_weight = self.config["text_weight"] if text_weight is None else float(text_weight)
         style_weight = self.config["style_weight"] if style_weight is None else float(style_weight)
 

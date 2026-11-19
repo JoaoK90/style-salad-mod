@@ -107,11 +107,11 @@ loss:
 
 steps: 34
 tau: 0.001
-epochs: 5
+epochs: 500
 lr: 0.0001
 valid_size: 0.1
 save_every: 100
-tsne_every: 100
+tsne_every: 50
 tsne_max_samples: 1000
 
 save_initial_checkpoint: true

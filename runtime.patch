@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Install loss-conditional training without replacing a customized trainer."""
+
+import argparse
+import ast
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import subprocess
+from zipfile import ZipFile, ZIP_DEFLATED
+
+MARKER = "STYLE_SALAD_LOSS_CONDITIONAL_V1"
+
+
+def patch_trainer(source):
+    if MARKER in source:
+        compile(source, "train.py", "exec")
+        return source
+    tree = ast.parse(source)
+    mains = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"]
+    if len(mains) != 1:
+        raise ValueError("Expected exactly one main() in train.py.")
+    main = mains[0]
+    epochs = [n for n in ast.walk(main) if isinstance(n, ast.For)
+              and isinstance(n.target, ast.Name) and n.target.id == "epoch"]
+    if len(epochs) != 1:
+        raise ValueError("Expected exactly one epoch loop.")
+    epoch = epochs[0]
+    outputs = [n for n in ast.walk(main) if isinstance(n, ast.Assign)
+               and any(isinstance(t, ast.Name) and t.id == "out" for t in n.targets)
+               and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)
+               and n.value.func.id == "model"]
+    training = [n for n in outputs if epoch.lineno < n.lineno <= epoch.end_lineno]
+    calibration = [n for n in outputs if n.lineno < epoch.lineno]
+    if len(training) != 1 or len(calibration) != 1:
+        raise ValueError("Expected one calibration forward and one training forward.")
+    priors = [n for n in ast.walk(main) if isinstance(n, ast.Expr)
+              and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute)
+              and isinstance(n.value.func.value, ast.Name) and n.value.func.value.id == "model"
+              and n.value.func.attr == "set_style_text_prior"]
+    rms = [n for n in ast.walk(main) if isinstance(n, ast.Expr)
+           and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)
+           and n.value.func.id == "print" and any(
+               isinstance(a, ast.Constant) and a.value == "Frozen RMS denominators:"
+               for a in n.value.args)]
+    if len(priors) != 1 or len(rms) != 1:
+        raise ValueError("Could not identify model initialization and RMS calibration boundaries.")
+    present = {n.id for n in ast.walk(main) if isinstance(n, ast.Name)}
+    if not {"model", "config", "writer", "scales", "batch_idx", "dataloader"} <= present:
+        raise ValueError("Trainer is missing variables required by the conditional integration.")
+    def after(node, text):
+        indent = " " * node.col_offset
+        return node.end_lineno, "".join(indent + line + "\n" for line in text.splitlines())
+    edits = [
+        after(priors[0], "initialize_conditional_training(model, config)"),
+        after(calibration[0], 'out["calibrate_tradeoff"] = True'),
+        after(rms[0], "save_conditional_metadata(model, config, scales)"),
+        after(training[0], 'if writer is not None and "alpha" in out:\n'
+              '    writer.add_scalar("Train/Alpha/mean", out["alpha"].mean().item(),\n'
+              '                      (epoch - 1) * len(dataloader) + batch_idx)'),
+    ]
+    insert = 0
+    for node in tree.body:
+        if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)) or (
+                isinstance(node, ast.ImportFrom) and node.module == "__future__"):
+            insert = node.end_lineno
+        else:
+            break
+    edits.append((insert, f"# {MARKER}\nfrom style_salad.training.conditional import "
+                  "initialize_conditional_training, save_conditional_metadata\n"))
+    lines = source.splitlines(keepends=True)
+    for position, text in sorted(edits, reverse=True):
+        lines[position:position] = [text]
+    result = "".join(lines)
+    compile(result, "train.py", "exec")
+    return result
+
+
+def new_config(project, template, base_config=None, init_checkpoint=None):
+    import yaml
+
+    if base_config is None:
+        candidates = ("configs/hti_train_val_eval.yaml", "configs/hti_train_val.yaml", "configs/ours.yaml")
+        base_config = next((name for name in candidates if (project / name).is_file()), None)
+    if base_config is None:
+        raise ValueError("No base YAML found. Pass --base-config PATH.")
+    config = yaml.safe_load((project / base_config).read_text())
+    defaults = yaml.safe_load(template.read_text())
+    config["run_name"] = "hti_loss_conditional"
+    config["checkpoint_name"] = "latest.ckpt"
+    config.pop("checkpoint_path", None)
+    config["init_checkpoint"] = init_checkpoint or defaults["init_checkpoint"]
+    config["init_checkpoint"] = str(Path(config["init_checkpoint"]).expanduser())
+    if not (project / config["init_checkpoint"]).is_file():
+        raise ValueError("Initial checkpoint not found: " + config["init_checkpoint"]
+                         + ". Pass --init-checkpoint PATH to a trained baseline checkpoint.")
+    config["lr"] = defaults["lr"]
+    config["model"]["loss_conditional"] = defaults["model"]["loss_conditional"]
+    config["model"]["style_guidance"] = 0.0
+    for name in ("conditional_style", "conditional_content"):
+        config["loss"][name] = defaults["loss"][name]
+    sampler = config["sampler"]
+    if (int(sampler["samples_per_style"]) % 2 or int(sampler["batch_size"]) % 2
+            or int(sampler["batch_size"]) % int(sampler["samples_per_style"])):
+        raise ValueError("Use even samples_per_style and a batch_size divisible by it.")
+    return yaml.safe_dump(config, sort_keys=False, allow_unicode=True), str(base_config)
+
+
+def install(project, base_config=None, init_checkpoint=None, dry_run=False):
+    project = Path(project).resolve()
+    package = Path(__file__).resolve().parent
+    patches = [package / "runtime.patch", package / "runtime_vm.patch"]
+    patches = [path for path in patches if path.is_file()]
+    metadata = json.loads((package / "bundle.json").read_text())
+    trainer = project / "src/style_salad/training/train.py"
+    config_path = project / "configs/hti_loss_conditional.yaml"
+    source = trainer.read_text()
+    def git(patch, *args):
+        return subprocess.run(["git", "-C", str(project), "apply", *args, str(patch)],
+                              text=True, capture_output=True)
+    if MARKER in source:
+        reverses = [git(path, "--reverse", "--check") for path in patches]
+        if any(result.returncode == 0 for result in reverses) and config_path.is_file():
+            print("Loss-conditional training is already installed. Existing configuration preserved.")
+            return
+        raise ValueError("An existing conditional installation was edited; no files were changed.")
+    if config_path.exists():
+        raise ValueError("Refusing to replace an existing configs/hti_loss_conditional.yaml.")
+    patched = patch_trainer(source)
+    config_text, base = new_config(project, package / "config_template.yaml", base_config, init_checkpoint)
+    checks = [(path, git(path, "--check", "--whitespace=nowarn")) for path in patches]
+    patch = next((path for path, result in checks if result.returncode == 0), None)
+    if patch is None:
+        details = "\n".join(str(path.name) + ":\n" + result.stderr for path, result in checks)
+        raise ValueError("Patch conflicts with local files; no files were changed.\n" + details)
+    print("Base configuration:", base)
+    print("Compatible source variant:", patch.stem)
+    print("Trainer structure checked; runtime patch checked.")
+    if dry_run:
+        print("Dry run passed. No files were changed.")
+        return
+    paths = [project / name for name in metadata["runtime_paths"]] + [trainer, config_path]
+    originals = {path: path.read_bytes() if path.exists() else None for path in paths}
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = project / "artifacts" / f"loss_conditional_backup_{stamp}.zip"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(backup, "w", ZIP_DEFLATED) as archive:
+        for path, content in originals.items():
+            if content is not None:
+                archive.writestr(str(path.relative_to(project)), content)
+    try:
+        result = git(patch, "--whitespace=nowarn")
+        if result.returncode:
+            raise ValueError(result.stderr)
+        for path, content in ((trainer, patched), (config_path, config_text)):
+            temporary = path.with_suffix(path.suffix + ".conditional_tmp")
+            temporary.write_text(content)
+            temporary.replace(path)
+    except Exception:
+        for path, content in originals.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(content)
+        raise
+    print("Backup:", backup)
+    print("Installed: configs/hti_loss_conditional.yaml")
+    print("Validation/epoch-eval settings preserved from the base configuration.")
+    print("Run: python -m unittest discover -s tests -p 'test_loss_conditional.py' -v")
+    print("Train: python -m style_salad.training.train --config configs/hti_loss_conditional.yaml")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", default=".")
+    parser.add_argument("--base-config")
+    parser.add_argument("--init-checkpoint")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    try:
+        install(args.project, args.base_config, args.init_checkpoint, args.dry_run)
+    except (ValueError, FileNotFoundError, SyntaxError) as error:
+        parser.exit(1, f"Installation stopped: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

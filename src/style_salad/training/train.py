@@ -1,3 +1,5 @@
+# STYLE_SALAD_LOSS_CONDITIONAL_V1
+from style_salad.training.conditional import initialize_conditional_training, save_conditional_metadata
 # STYLE_SALAD_EPOCH_EVAL_V1
 from style_salad.training.epoch_eval import prepare_epoch_evaluator
 # STYLE_SALAD_VALIDATION_V2
@@ -108,6 +110,7 @@ def main():
     model = Text2StylizedMotion(model_cfg).to(device)
     style_names = [dataset.idx_to_style[i] for i in range(len(dataset.idx_to_style))]
     model.set_style_text_prior(style_names)
+    initialize_conditional_training(model, config)
 
     optimizer = torch.optim.Adam(
         (p for p in model.parameters() if p.requires_grad),
@@ -137,6 +140,7 @@ def main():
 
             with torch.cuda.amp.autocast(enabled=amp_enabled, dtype=amp_dtype):
                 out = model(captions, motions, num_frames, style_idxs) #
+                out["calibrate_tradeoff"] = True
                 losses = {}
                 losses_denoiser = {}
                 for name, fn in loss_fns.items():
@@ -170,6 +174,7 @@ def main():
             else:
                 scales[name] = 1.0
         print("Frozen RMS denominators:", {k: round(v, 6) for k, v in scales.items()})
+        save_conditional_metadata(model, config, scales)
 
     # Training
     model.train()
@@ -213,6 +218,9 @@ def main():
 
                 with torch.cuda.amp.autocast(enabled=amp_enabled, dtype=amp_dtype):
                     out = model(captions, motions, num_frames, style_idxs)
+                    if writer is not None and "alpha" in out:
+                        writer.add_scalar("Train/Alpha/mean", out["alpha"].mean().item(),
+                                          (epoch - 1) * len(dataloader) + batch_idx)
 
                     # n = 4
                     # print("### captions:", captions[:n])

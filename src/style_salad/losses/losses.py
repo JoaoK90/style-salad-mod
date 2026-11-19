@@ -69,9 +69,30 @@ def loss_soft_supcon(config, model, out):
     return -(target * log_p).sum(dim=1).mean()
 
 
+def _conditional_loss(out, name, style_objective):
+    errors = out[f"conditional_{name}_error"].float()
+    valid = torch.ones_like(errors) if style_objective else out["content_valid"].float()
+    # RMS denominators are calibrated on UNWEIGHTED objectives. In train/val,
+    # the exact alpha passed to the model weights each sample before reduction.
+    coefficient = 1.0
+    if not out.get("calibrate_tradeoff", False):
+        coefficient = out["alpha"] if style_objective else 1.0 - out["alpha"]
+    return (errors * valid * coefficient).sum() / valid.sum().clamp_min(1.0)
+
+
+def loss_conditional_style(config, model, out):
+    return _conditional_loss(out, "style", style_objective=True)
+
+
+def loss_conditional_content(config, model, out):
+    return _conditional_loss(out, "content", style_objective=False)
+
+
 LOSS_REGISTRY = {
     "style"   : loss_style,
     "supcon"  : loss_supcon,
     "soft_supcon": loss_soft_supcon,
+    "conditional_style": loss_conditional_style,
+    "conditional_content": loss_conditional_content,
 }
     

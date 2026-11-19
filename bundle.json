@@ -1,0 +1,987 @@
+diff --git a/README.md b/README.md
+index 9d99929..9a5132c 100644
+--- a/README.md
++++ b/README.md
+@@ -161,6 +161,11 @@ style-salad-train --config configs/ours.yaml
+ Training requires a CUDA-capable GPU. It writes checkpoints to
+ `checkpoints/t2sm/ours/` and logs/plots under `outputs/ours/` and `artifacts/`.
+ 
++For the experimental learned style/content preference (`alpha`), see
++[loss-conditional training](docs/LOSS_CONDITIONAL.md). It adds two auxiliary
++objectives and an opt-in preference conditioner; baseline configurations remain
++available.
++
+ ## Acknowledgements
+ 
+ This repository vendors a minimal subset of SALAD and MLD/SMooDi utility code
+diff --git a/docs/LOSS_CONDITIONAL.md b/docs/LOSS_CONDITIONAL.md
+new file mode 100644
+index 0000000..b628d8b
+--- /dev/null
++++ b/docs/LOSS_CONDITIONAL.md
+@@ -0,0 +1,179 @@
++# Controle aprendido de estilo e conteúdo
++
++Esta é uma extensão experimental do Style-SALAD. Treina **movimentos**, usando um
++único controle `alpha`. Não é uma implementação oficial do artigo Style-SALAD.
++Implementa a ideia de condicionar a rede nos mesmos coeficientes usados na loss:
++[Loss-Conditional Training, Google Research](https://research.google/blog/optimizing-multiple-loss-functions-with-loss-conditional-training/).
++
++## O que foi implementado
++
++Para cada amostra do batch, o treino sorteia `alpha ~ Uniform(alpha_min, alpha_max)`.
++Um MLP recebe `[alpha, 1-alpha]` e soma sua saída ao embedding que alimenta a
++HyperLoRA. O embedding usado pela SupCon e o alvo da referência de estilo continuam
++separados desse condicionamento. A última camada do MLP começa em zero: antes de
++aprender, a adaptação mantém o comportamento do checkpoint inicial para todo alpha.
++
++O objetivo por amostra é:
++
++```text
++L = w_v * L_velocity / scale_v
++  + w_supcon * L_supcon / scale_supcon
++  + w_s * alpha * L_style / scale_style
++  + w_c * (1-alpha) * L_content / scale_content
++```
++
++SupCon é calculada no batch, e as outras parcelas são reduzidas por média. Os
++pesos `w_*` vêm do YAML; o padrão é 1. `lambda_v` permanece fixo. A calibração RMS
++das duas novas losses usa seus valores SEM alpha; os denominadores são congelados
++antes do treino. O coeficiente de cada amostra é aplicado antes da média.
++
++| Nome no YAML | Cálculo |
++| --- | --- |
++| `loss.style` | MSE de velocity original, sem alteração |
++| `loss.supcon` | Organização dos embeddings de estilo original |
++| `loss.conditional_style` | `alpha * (1 - cosine(E_frozen(z0_pred), E_frozen(z_ref)))` |
++| `loss.conditional_content` | `(1-alpha) * masked_MSE(z0_pred, z0_base_text)` |
++
++`z0_pred = sqrt(alpha_bar_t) * z_t - sqrt(1-alpha_bar_t) * v_pred`.
++O encoder de estilo professor é uma cópia congelada do checkpoint **já treinado**.
++A referência é a amostra vizinha do mesmo estilo, como no pareamento original.
++O professor recebe o latent estimado SEM `detach()`, para que o gradiente alcance
++o aluno, embora seus próprios parâmetros permaneçam congelados.
++
++`z0_base_text` é a estimativa do denoiser base com o mesmo texto, latent ruidoso e
++timestep, usando `style=None` para desativar as adaptações HyperLoRA. Essa referência
++é calculada com `no_grad()`. Os pesos base já são congelados; o experimento verifica
++isso. Denoiser, VAE e professor ficam em `eval()` neste experimento para desativar
++dropout; o aluno continua recebendo gradientes. Captions removidas pelo text dropout
++não contribuem para a nova loss de conteúdo. Padding não entra na MSE auxiliar.
++
++**A loss de conteúdo é uma aproximação por distilação da previsão do denoiser base**,
++não uma medida independente da semântica do texto. Pode preservar características
++além da ação, inclusive informações do movimento presentes em `z_t`. O encoder de
++estilo também é uma aproximação: não garante separação perfeita de estilo e ação.
++Resultados monotônicos ou melhores métricas não estão garantidos.
++
++## Instalação do pacote
++
++Na raiz do seu projeto, após baixar o ZIP:
++
++```bash
++conda activate salad-hti-2026
++unzip -o Style_SALAD_loss_conditional.zip
++python style_salad_loss_conditional/install_loss_conditional.py
++python -m unittest discover -s tests -p 'test_loss_conditional.py' -v
++```
++
++O instalador verifica o patch inteiro antes de alterar arquivos, cria um backup e
++integra os hooks no `train.py` pela estrutura Python. Ele preserva modificações que
++não conflitam. Se houver conflito nos demais arquivos, para sem instalar. É baseado
++no commit `4faebb83ccda8630e27fbe2189aed1928f4623a0` do seu repositório.
++
++Se encontrar `configs/hti_train_val_eval.yaml`, usa esse YAML como base do novo
++`configs/hti_loss_conditional.yaml`, preservando validação e SRA/FID por epoch.
++Senão, tenta `configs/hti_train_val.yaml`; se nenhum existir, usa `configs/ours.yaml`.
++Também aceita `--base-config CAMINHO` e `--init-checkpoint CAMINHO`.
++Não reinstale os pacotes antigos depois de aplicar este pacote.
++
++## Iniciar o experimento
++
++Confira o checkpoint inicial no novo YAML:
++
++```yaml
++init_checkpoint: ./checkpoints/t2sm/ours/epoch_0100.ckpt
++
++model:
++  # ... demais campos existentes ...
++  style_guidance: 0.0
++  loss_conditional:
++    enabled: true
++    alpha_min: 0.0
++    alpha_max: 1.0
++    eval_alpha: 0.5
++    inference_alpha: 0.5
++    hidden_dim: 64
++```
++
++Pode substituir `init_checkpoint` por um checkpoint seu, já treinado e compatível
++com a arquitetura. Um checkpoint aleatório não fornece um critério de estilo útil.
++A inicialização é um fine-tuning com otimizador novo; **resume exato não foi
++implementado**. Checkpoints condicionais são recusados como `init_checkpoint`, pois
++reinicializar o professor e a calibração mudaria o objetivo do experimento.
++
++```bash
++python -m style_salad.training.train --config configs/hti_loss_conditional.yaml
++```
++
++A configuração nova usa `lr: 0.00001`, mantém a SupCon e inclui as duas novas losses.
++Use batches pares e `samples_per_style` par, como `batch_size: 64` e
++`samples_per_style: 4`. A troca entre amostras adjacentes exige estilos iguais.
++Se houver validação instalada, as suas losses usam `eval_alpha: 0.5`; o eval por
++epoch usa `inference_alpha: 0.5`. Isso mantém a preferência fixa entre epochs.
++Sem o complemento de validação instalado, este pacote não cria uma divisão nova.
++
++As novas curvas aparecem em `Train/Raw`, `Train/Norm` e `Train/Scaled`, com os nomes
++`conditional_style` e `conditional_content`. Nelas, os valores de treino já incluem
++o coeficiente sorteado; a calibração não. `Train/Alpha/mean` acompanha a amostragem.
++Os pesos e denominadores são registrados em
++`outputs/hti_loss_conditional/loss_conditional.json`.
++Checkpoints ficam em `checkpoints/t2sm/hti_loss_conditional/` e incluem o MLP de alpha.
++Com os complementos anteriores instalados, logs e PNGs de validação/SRA/FID continuam
++nos subdiretórios do novo experimento.
++
++## Comparar o mesmo checkpoint
++
++Depois de treinar, execute mantendo referência, texto, duração, seed e guidance:
++
++```bash
++for alpha in 0.2 0.5 0.8; do
++  python -m style_salad.cli.generate \
++    --config configs/hti_loss_conditional.yaml \
++    --ref_motion_id 031617 \
++    --caption "a person walks forward" \
++    --checkpoint_path checkpoints/t2sm/hti_loss_conditional/latest.ckpt \
++    --seed 42 --alpha "$alpha" --output_length 120 --num_samples 4
++done
++```
++
++Cada alpha ganha um diretório distinto. `metadata.json` registra alpha, seed e
++checkpoint. Pela API, pode passar `guidance={"alpha": 0.8}` a `model.generate()`;
++também são aceitos coeficientes diferentes por amostra. Use valores dentro do
++intervalo visto no treino. Alpha alto pede maior peso da loss de estilo, sem
++representar uma porcentagem garantida de estilo. O MLP inicialmente produz a mesma
++saída para todos os valores: você precisa treinar os novos parâmetros.
++
++No avaliador completo:
++
++```bash
++for alpha in 0.2 0.5 0.8; do
++  python -m style_salad.evaluation.evaluate \
++    --config configs/hti_loss_conditional.yaml \
++    --checkpoint_path checkpoints/t2sm/hti_loss_conditional/latest.ckpt \
++    --alpha "$alpha" --csv_name "metrics_conditional_alpha_${alpha}.csv"
++done
++```
++
++Compare SRA junto com R-precision/Matching Score, FID e animações em várias seeds.
++As primeiras medem estilo e alinhamento ao texto; FID sozinho não mede conteúdo.
++Evite selecionar configurações no teste: use a validação para escolher e reserve
++o teste para o resultado final. Um checkpoint inicial que já viu os dados de teste
++não é adequado para alegar generalização nesse mesmo teste.
++
++## Onde editar
++
++| Arquivo | Responsabilidade |
++| --- | --- |
++| `src/style_salad/models/tradeoff.py` | Amostragem, MLP de alpha e verificação dos checkpoints |
++| `src/style_salad/models/t2sm.py` | Condicionamento no forward/geração e cálculo dos erros auxiliares |
++| `src/style_salad/losses/losses.py` | Combinação por amostra usando alpha ou 1-alpha |
++| `src/style_salad/training/conditional.py` | Warm start, professor congelado e metadados |
++| `src/style_salad/training/train.py` | Inicialização antes do otimizador e calibração |
++
++## Verificações executadas
++
++13 testes em CPU: coeficientes antes da média, extremos, padding, gradientes do aluno
++e do MLP, professores congelados, batches inválidos, checkpoints, modos de execução,
++bfloat16 e forward/backward com o Transformer real em dimensão reduzida, seguido
++de difusão reversa completa com 4 passos. VAE/CLIP foram substituídos por módulos
++pequenos nesse teste de integração; nenhum dataset ou modelo externo foi baixado
++para executá-lo. O treino real com os assets e GPU ainda precisa ser executado na VM.
+diff --git a/src/style_salad/evaluation/evaluate.py b/src/style_salad/evaluation/evaluate.py
+index dddc02a..c0abbc8 100644
+--- a/src/style_salad/evaluation/evaluate.py
++++ b/src/style_salad/evaluation/evaluate.py
+@@ -170,9 +170,8 @@ class SmoodiEval():
+             ckpt_path = pjoin(config["checkpoint_dir"], config.get("checkpoint_name", "latest.ckpt"))
+         if not os.path.isfile(ckpt_path):
+             raise FileNotFoundError(f"Missing Style-SALAD checkpoint: {ckpt_path}")
+-        self.model.load_state_dict(
+-            torch.load(ckpt_path, map_location=self.device, weights_only=True), strict=False
+-        )
++        from style_salad.models.tradeoff import load_adaptation_state
++        load_adaptation_state(self.model, torch.load(ckpt_path, map_location=self.device, weights_only=True))
+         self.model.eval()
+         for p in self.model.parameters():
+             p.requires_grad = False
+@@ -355,6 +354,8 @@ class SmoodiEval():
+ def load_config():
+     parser = argparse.ArgumentParser()
+     parser.add_argument('--config', type=str, required=True, help='Path to config file (YAML)')
++    parser.add_argument('--alpha', type=float, default=None,
++                        help='Learned style/content preference for a conditional checkpoint')
+     parser.add_argument('--style_weight', type=float, default=None,
+                         help='Override config.model.style_weight at runtime')
+     parser.add_argument('--style_guidance', type=float, default=None,
+@@ -393,6 +394,12 @@ def load_config():
+     config["result_dir"]     = os.path.join(config["result_dir"], run_name)
+     config["checkpoint_dir"] = os.path.join(config["checkpoint_dir"], run_name)
+ 
++    if args.alpha is not None:
++        conditional_cfg = config["model"].get("loss_conditional", {})
++        if not conditional_cfg.get("enabled", False):
++            raise ValueError("--alpha requires model.loss_conditional.enabled: true.")
++        conditional_cfg["inference_alpha"] = args.alpha
++
+     if args.style_weight is not None:
+         if "model" not in config or not isinstance(config["model"], dict):
+             config["model"] = {}
+@@ -466,11 +473,15 @@ def main():
+ 
+     csv_dir  = config.get("evaluation_dir", "./artifacts/evaluation")
+     csv_name = config.get("csv_name", "metrics.csv")
++    if config["model"].get("loss_conditional", {}).get("enabled", False):
++        # Avoid mixing a new schema into the default legacy metrics CSV.
++        row["alpha"] = config["model"]["loss_conditional"].get("inference_alpha", 0.5)
++        if csv_name == "metrics.csv":
++            csv_name = f"metrics_alpha_{row['alpha']:g}.csv"
+     csv_file = os.path.join(csv_dir, csv_name)
+     os.makedirs(csv_dir, exist_ok=True)
+     exists = os.path.isfile(csv_file)
+-
+-    fieldnames = ["run", "style_weight", "style_guidance"] + list(metrics.keys())
++    fieldnames = ["run", "style_weight", "style_guidance"] + (["alpha"] if "alpha" in row else []) + list(metrics.keys())
+ 
+     with open(csv_file, "a", newline="") as f:
+         writer = csv.DictWriter(f, fieldnames=fieldnames)
+diff --git a/src/style_salad/experiments/get_teaser_current.py b/src/style_salad/experiments/get_teaser_current.py
+--- a/src/style_salad/experiments/get_teaser_current.py
++++ b/src/style_salad/experiments/get_teaser_current.py
+@@ -11,6 +11,7 @@
+ 
+ from style_salad.data.dataset import Dataset100STYLE
+ from style_salad.models.t2sm import Text2StylizedMotion
++from style_salad.models.tradeoff import load_adaptation_state
+ from style_salad.utils.motion import recover_from_ric
+ from style_salad.utils.render_world_floor import plot_3d_motion
+ 
+@@ -46,6 +47,8 @@
+     parser.add_argument("--text_weight", type=float, default=None, help="Override classifier-free text guidance weight.")
+     parser.add_argument("--style_weight", type=float, default=None, help="Override classifier-free style guidance weight. Use 0 for text-only.")
+     parser.add_argument("--style_guidance", type=float, default=None, help="Override gradient style guidance. Use 0 for text-only.")
++    parser.add_argument("--alpha", type=float, default=None, help="Learned style/content preference in [0, 1]; requires a conditional checkpoint.")
++    parser.add_argument("--checkpoint_path", type=str, default=None, help="Exact adaptation checkpoint path.")
+     parser.add_argument("--num_inference_steps", type=int, default=50, help="Reverse diffusion steps for sampling.")
+     parser.add_argument("--output_tag", type=str, default=None, help="Optional folder tag inserted under the run result folder.")
+     parser.add_argument("--output_dir", type=str, default=None, help="Exact output directory for this run. Overrides the default folder layout.")
+@@ -74,6 +77,12 @@
+         value = getattr(args, key)
+         if value is not None:
+             model_cfg[key] = float(value)
++    if args.alpha is not None:
++        if not model_cfg.get("loss_conditional", {}).get("enabled", False):
++            raise ValueError("--alpha needs a config with model.loss_conditional.enabled: true.")
++        model_cfg["loss_conditional"]["inference_alpha"] = args.alpha
++    if args.checkpoint_path is not None:
++        config["checkpoint_path"] = args.checkpoint_path
+ 
+     config["_cli"] = {
+         "ref_motion_id": str(args.ref_motion_id),
+@@ -95,7 +104,7 @@
+         ckpt_path = os.path.join(config["checkpoint_dir"], config.get("checkpoint_name", "latest.ckpt"))
+     if not os.path.isfile(ckpt_path):
+         raise FileNotFoundError(f"Missing Style-SALAD checkpoint: {ckpt_path}")
+-    model.load_state_dict(torch.load(ckpt_path, map_location=device), strict=False)
++    load_adaptation_state(model, torch.load(ckpt_path, map_location=device, weights_only=True))
+     model.eval()
+     return model
+ 
+@@ -157,6 +166,8 @@
+         tag_parts.append(fmt_tag("w", style_weight))
+     if style_guidance is not None:
+         tag_parts.append(fmt_tag("g", style_guidance))
++    if config["model"].get("loss_conditional", {}).get("enabled", False):
++        tag_parts.append(fmt_tag("a", config["model"]["loss_conditional"].get("inference_alpha", 0.5)))
+ 
+     style_tag = "_".join(tag_parts) if tag_parts else "default"
+     parts = [config["result_dir"]]
+@@ -262,6 +273,7 @@
+         "text_weight": float(config["model"].get("text_weight", 0.0)),
+         "style_weight": float(config["model"].get("style_weight", 0.0)),
+         "style_guidance": float(config["model"].get("style_guidance", 0.0)),
++        "alpha": config["model"].get("loss_conditional", {}).get("inference_alpha"),
+         "checkpoint": config.get("checkpoint_path") or os.path.join(config["checkpoint_dir"], config.get("checkpoint_name", "latest.ckpt")),
+         "output_dir": output_dir,
+     }
+diff --git a/src/style_salad/losses/losses.py b/src/style_salad/losses/losses.py
+index d4c8eaa..179a63d 100644
+--- a/src/style_salad/losses/losses.py
++++ b/src/style_salad/losses/losses.py
+@@ -69,9 +69,30 @@ def loss_soft_supcon(config, model, out):
+     return -(target * log_p).sum(dim=1).mean()
+ 
+ 
++def _conditional_loss(out, name, style_objective):
++    errors = out[f"conditional_{name}_error"].float()
++    valid = torch.ones_like(errors) if style_objective else out["content_valid"].float()
++    # RMS denominators are calibrated on UNWEIGHTED objectives. In train/val,
++    # the exact alpha passed to the model weights each sample before reduction.
++    coefficient = 1.0
++    if not out.get("calibrate_tradeoff", False):
++        coefficient = out["alpha"] if style_objective else 1.0 - out["alpha"]
++    return (errors * valid * coefficient).sum() / valid.sum().clamp_min(1.0)
++
++
++def loss_conditional_style(config, model, out):
++    return _conditional_loss(out, "style", style_objective=True)
++
++
++def loss_conditional_content(config, model, out):
++    return _conditional_loss(out, "content", style_objective=False)
++
++
+ LOSS_REGISTRY = {
+     "style"   : loss_style,
+     "supcon"  : loss_supcon,
+     "soft_supcon": loss_soft_supcon,
++    "conditional_style": loss_conditional_style,
++    "conditional_content": loss_conditional_content,
+ }
+     
+diff --git a/src/style_salad/models/t2sm.py b/src/style_salad/models/t2sm.py
+--- a/src/style_salad/models/t2sm.py
++++ b/src/style_salad/models/t2sm.py
+@@ -1,4 +1,5 @@
+ from typing import Any, Dict, Optional
++from copy import deepcopy
+ 
+ import numpy as np
+ import torch
+@@ -10,6 +11,7 @@
+ 
+ from style_salad.models.denoiser import DENOISER_REGISTRY
+ from style_salad.models.style import STYLE_REGISTRY
++from style_salad.models.tradeoff import TradeoffConditioner, masked_latent_mse
+ from salad.models.vae.model import VAE
+ from salad.utils.get_opt import get_opt
+ from style_salad.utils.motion import recover_from_ric, recover_root_rot_pos
+@@ -31,6 +33,14 @@
+         self.style_encoder = STYLE_REGISTRY[style_encoder_class](style_encoder_cfg).to(self.device)
+         self.denoiser = load_denoiser(config["denoiser"], self.opt, self.vae_opt.latent_dim).to(self.device)
+ 
++        conditional_cfg = config.get("loss_conditional", {})
++        self.tradeoff_conditioner = None
++        self.style_teacher = None
++        if conditional_cfg.get("enabled", False):
++            self.tradeoff_conditioner = TradeoffConditioner(
++                int(style_encoder_cfg["style_dim"]), conditional_cfg
++            ).to(self.device)
++
+         self.scheduler = DDIMScheduler(
+             num_train_timesteps=self.opt.num_train_timesteps,
+             beta_start=self.opt.beta_start,
+@@ -46,6 +56,28 @@
+         self.register_buffer("motion_mean", torch.empty(0), persistent=False)
+         self.register_buffer("motion_std", torch.empty(0), persistent=False)
+         self.last_debug_info: Dict[str, Any] = {}
++
++    def train(self, mode=True):
++        super().train(mode)
++        if self.tradeoff_conditioner is not None:
++            # Gradients still traverse the student denoiser. eval() only disables
++            # dropout, making its shared, frozen text-only teacher stationary.
++            self.vae.eval()
++            self.denoiser.eval()
++        if self.style_teacher is not None:
++            self.style_teacher.eval()
++        return self
++
++    def initialize_style_teacher(self):
++        """Call only AFTER loading an already trained Style-SALAD checkpoint."""
++        if self.tradeoff_conditioner is None:
++            raise ValueError("The style teacher requires loss-conditional mode.")
++        # style=None must select a completely frozen base denoiser.
++        unexpected = [name for name, p in self.denoiser.named_parameters()
++                      if p.requires_grad and "lora" not in name]
++        if unexpected:
++            raise ValueError(f"Content teacher contains trainable base weights: {unexpected[:4]}")
++        self.style_teacher = deepcopy(self.style_encoder).requires_grad_(False).eval()
+ 
+     @torch.no_grad()
+     def set_style_text_prior(self, style_names):
+@@ -137,13 +169,31 @@
+         decoded_motion = self.vae.decode(x0_hat)
+         return decoded_motion * motion_len_mask[..., None].float()
+ 
+-    def forward(self, text, motion, num_frames, style_label):
+-        text = ["" if np.random.rand() < self.config["text_drop"] else t for t in text]
++    def forward(self, text, motion, num_frames, style_label, alpha=None):
++        conditional = self.tradeoff_conditioner is not None
++        if alpha is not None and not conditional:
++            raise ValueError("alpha requires model.loss_conditional.enabled: true.")
++        if conditional and self.style_teacher is None:
++            raise RuntimeError("Load a pretrained checkpoint and initialize_style_teacher() before forward().")
++        # Keep legacy behavior outside the opt-in experiment. Conditional validation
++        # uses full captions and eval_alpha, rather than resampling a preference.
++        if self.training or not conditional:
++            text = ["" if np.random.rand() < self.config["text_drop"] else t for t in text]
+         latent, len_mask = self._encode_motion_latent(motion, num_frames)
+         style = self._extract_style_embedding(latent, len_mask)
+         # latent = z0 target (gt)
++
++        if conditional and (style.size(0) % 2 or style.size(0) < 2):
++            raise ValueError("Conditional training needs even, style-paired batches.")
+         swap_idx = torch.arange(style.size(0), device=style.device) ^ 1
+         style_swapped = style[swap_idx]
++        if conditional:
++            if not torch.equal(style_label, style_label[swap_idx]):
++                raise ValueError("Adjacent samples must have the same style label (samples_per_style: 4).")
++            alpha = self.tradeoff_conditioner.resolve(
++                latent.shape[0], latent.device, value=alpha, training=self.training
++            )
++            style_swapped = self.tradeoff_conditioner(style_swapped, alpha)
+ 
+         timesteps = torch.randint(
+             0,
+@@ -173,7 +223,7 @@
+         )
+         pred_x0 = pred_x0 * len_mask[..., None, None].float()
+ 
+-        return {
++        out = {
+             "pred": pred,
+             "pred_x0": pred_x0,
+             "latent": latent,
+@@ -183,6 +233,26 @@
+             "style_idx": style_label,
+             "len_mask": len_mask,
+         }
++        if conditional:
++            with torch.no_grad():
++                target_style = F.normalize(
++                    self.style_teacher(latent[swap_idx], len_mask[swap_idx]).float(), dim=1
++                )
++                # style=None bypasses ALL HyperLoRA branches and the preference
++                # conditioner. No extra denoiser copy is needed.
++                self.denoiser.eval()
++                base_pred, _ = self.denoiser(noisy_latent, timesteps, text, len_mask, style=None)
++                content_target = self._recover_x0_from_v(noisy_latent, base_pred, timesteps)
++            # Frozen parameters, but NO no_grad/detach here: this branch must
++            # propagate gradients through pred_x0 into the student denoiser.
++            predicted_style = F.normalize(self.style_teacher(pred_x0, len_mask).float(), dim=1)
++            out.update({
++                "alpha": alpha,
++                "conditional_style_error": 1.0 - (predicted_style * target_style).sum(dim=1),
++                "conditional_content_error": masked_latent_mse(pred_x0, content_target, len_mask),
++                "content_valid": torch.tensor([bool(t.strip()) for t in text], device=latent.device),
++            })
++        return out
+ 
+     @torch.no_grad()
+     def style(self, batch):
+@@ -212,6 +282,7 @@
+             lengths=lengths,
+             style_lengths=style_lengths,
+             num_inference_steps=int(guidance.get("num_inference_steps", 50)),
++            alpha=guidance.get("alpha"),
+         )
+         if init_motion is not None:
+             if init_lengths is None:
+@@ -254,6 +325,7 @@
+             lengths=lengths,
+             style_lengths=style_lengths,
+             num_inference_steps=num_inference_steps,
++            alpha=guidance.get("alpha"),
+         )
+ 
+         z = torch.randn(ctx["z_shape"], device=self.device, dtype=torch.float32)
+@@ -303,7 +375,7 @@
+             "step_trajectory_losses": rollout_debug.get("step_trajectory_losses", []) if record_step_losses else [],
+         }
+ 
+-    def _prepare_sampling_context(self, motion, text, lengths, style_lengths, num_inference_steps=50):
++    def _prepare_sampling_context(self, motion, text, lengths, style_lengths, num_inference_steps=50, alpha=None):
+         motion = motion.to(self.device)
+         lengths = lengths.to(self.device)
+         style_lengths = style_lengths.to(self.device)
+@@ -325,12 +397,22 @@
+             text_word_emb, text_ca_mask, text_token_pos = self.denoiser.clip_model.encode_text(text)
+             text_word_emb = self.denoiser.word_emb(text_word_emb)
+ 
++            conditioned_style = style
++            if self.tradeoff_conditioner is not None:
++                value = self.tradeoff_conditioner.inference_alpha if alpha is None else alpha
++                alpha = self.tradeoff_conditioner.resolve(B, self.device, value=value)
++                conditioned_style = self.tradeoff_conditioner(style, alpha)
++            elif alpha is not None:
++                raise ValueError("alpha requires model.loss_conditional.enabled: true.")
++
+         return {
+             "batch_size": B,
+             "lengths": lengths,
+             "len_mask": len_mask,
+             "motion_len_mask": motion_len_mask,
+             "style": style.detach(),
++            "conditioned_style": conditioned_style.detach(),
++            "alpha": alpha,
+             "timesteps": timesteps,
+             "z_shape": (B, lengths.max() // 4, 7, self.vae_opt.latent_dim),
+             "uncond_word_emb": uncond_word_emb,
+@@ -344,7 +426,7 @@
+     def _predict_v_with_scales(self, z, timestep, ctx, text_weight=None, style_weight=None):
+         B = ctx["batch_size"]
+         len_mask = ctx["len_mask"]
+-        style = ctx["style"]
++        style = ctx.get("conditioned_style", ctx["style"])
+         text_weight = self.config["text_weight"] if text_weight is None else float(text_weight)
+         style_weight = self.config["style_weight"] if style_weight is None else float(style_weight)
+ 
+diff --git a/src/style_salad/models/tradeoff.py b/src/style_salad/models/tradeoff.py
+new file mode 100644
+index 0000000..ae37152
+--- /dev/null
++++ b/src/style_salad/models/tradeoff.py
+@@ -0,0 +1,83 @@
++"""Loss-conditional style modulation and checkpoint validation."""
++
++import math
++
++import torch
++import torch.nn as nn
++
++
++def alpha_tensor(value, batch_size, device, low=0.0, high=1.0):
++    alpha = torch.as_tensor(value, device=device, dtype=torch.float32)
++    if alpha.ndim == 0:
++        alpha = alpha.expand(batch_size)
++    if alpha.shape != (batch_size,):
++        raise ValueError(f"alpha must be a scalar or a vector of shape ({batch_size},).")
++    if not torch.isfinite(alpha).all() or (alpha < low).any() or (alpha > high).any():
++        raise ValueError(f"alpha must be finite and within [{low}, {high}].")
++    return alpha
++
++
++class TradeoffConditioner(nn.Module):
++    """Add a learned preference embedding before the HyperLoRA networks.
++
++    The zero-initialized residual preserves the warm-start model initially.
++    Its input is also the coefficient used to combine the auxiliary losses.
++    """
++
++    def __init__(self, style_dim, config):
++        super().__init__()
++        self.low = float(config.get("alpha_min", 0.0))
++        self.high = float(config.get("alpha_max", 1.0))
++        self.eval_alpha = float(config.get("eval_alpha", 0.5))
++        self.inference_alpha = float(config.get("inference_alpha", 0.5))
++        if not 0.0 <= self.low < self.high <= 1.0:
++            raise ValueError("Require 0 <= alpha_min < alpha_max <= 1.")
++        if not all(math.isfinite(x) and self.low <= x <= self.high
++                   for x in (self.eval_alpha, self.inference_alpha)):
++            raise ValueError("eval_alpha and inference_alpha must lie in the training interval.")
++        self.net = nn.Sequential(
++            nn.Linear(2, int(config.get("hidden_dim", 64))),
++            nn.SiLU(),
++            nn.Linear(int(config.get("hidden_dim", 64)), style_dim),
++        )
++        nn.init.zeros_(self.net[-1].weight)
++        nn.init.zeros_(self.net[-1].bias)
++
++    def resolve(self, batch_size, device, value=None, training=False):
++        if value is None and training:
++            return torch.rand(batch_size, device=device) * (self.high - self.low) + self.low
++        if value is None:
++            value = self.eval_alpha
++        return alpha_tensor(value, batch_size, device, self.low, self.high)
++
++    def forward(self, style, alpha):
++        coefficients = torch.stack((alpha, 1.0 - alpha), dim=-1)
++        # Do not normalize afterward: normalization could erase preference magnitude.
++        return style + self.net(coefficients).to(style.dtype)
++
++
++def load_adaptation_state(model, state, allow_new_conditioner=False):
++    """Load saved adaptation weights without silently losing a learned control.
++
++    Legacy checkpoints may initialize a NEW conditional experiment only. Generation
++    of a conditional model requires its saved conditioner parameters.
++    """
++    prefix = "tradeoff_conditioner."
++    conditional = getattr(model, "tradeoff_conditioner", None) is not None
++    if not conditional and any(key.startswith(prefix) for key in state):
++        raise ValueError("This checkpoint needs model.loss_conditional.enabled: true.")
++    expected = {name for name, p in model.named_parameters() if p.requires_grad}
++    missing = expected - state.keys()
++    allowed = {key for key in missing if key.startswith(prefix)} if allow_new_conditioner else set()
++    if missing - allowed:
++        names = ", ".join(sorted(missing - allowed)[:6])
++        raise ValueError(f"Incomplete adaptation checkpoint; missing parameters: {names}")
++    return model.load_state_dict(state, strict=False)
++
++
++def masked_latent_mse(pred, target, mask):
++    """One float32 error per sample; padding never changes its denominator."""
++    valid = mask[:, :, None, None].to(torch.float32)
++    numerator = ((pred.float() - target.float()).square() * valid).sum(dim=(1, 2, 3))
++    denominator = valid.sum(dim=(1, 2, 3)) * pred.shape[2] * pred.shape[3]
++    return numerator / denominator.clamp_min(1.0)
+diff --git a/src/style_salad/training/conditional.py b/src/style_salad/training/conditional.py
+new file mode 100644
+index 0000000..d0f9e89
+--- /dev/null
++++ b/src/style_salad/training/conditional.py
+@@ -0,0 +1,54 @@
++"""Warm-start an opt-in loss-conditional experiment."""
++
++import torch
++import json
++from pathlib import Path
++
++from style_salad.models.tradeoff import load_adaptation_state
++
++
++def initialize_conditional_training(model, config):
++    if model.tradeoff_conditioner is None:
++        if any(name.startswith("conditional_") for name in config["loss"]):
++            raise ValueError("Conditional losses need model.loss_conditional.enabled: true.")
++        return
++    required = {"style", "conditional_style", "conditional_content"}
++    if not required.issubset(config["loss"]):
++        raise ValueError(f"Conditional training requires losses {sorted(required)}.")
++    if any(float(config["loss"][name]["weight"]) <= 0 for name in required):
++        raise ValueError("Velocity and both conditional losses need positive weights.")
++    if any(not config["loss"][name].get("normalize", True)
++           for name in ("conditional_style", "conditional_content")):
++        raise ValueError("Use RMS normalization for both conditional objectives.")
++    if int(config.get("steps", 0)) < 1:
++        raise ValueError("Conditional training needs at least one RMS calibration batch.")
++    if model.scheduler.config.prediction_type != "v_prediction":
++        raise ValueError("This experiment requires the pretrained v_prediction denoiser.")
++    checkpoint = config.get("init_checkpoint")
++    if not checkpoint:
++        raise ValueError("Set init_checkpoint to an already trained Style-SALAD checkpoint.")
++    state = torch.load(checkpoint, map_location=model.device, weights_only=True)
++    # Continuing this experiment would also require the original teacher and RMS
++    # scales. Refuse to silently reset either using a new conditional checkpoint.
++    if any(name.startswith("tradeoff_conditioner.") for name in state):
++        raise ValueError("init_checkpoint must be the baseline checkpoint; exact resume is not implemented.")
++    load_adaptation_state(model, state, allow_new_conditioner=True)
++    model.initialize_style_teacher()
++    model.train(model.training)
++    print(f"Loss-conditional warm start: {checkpoint}; alpha in "
++          f"[{model.tradeoff_conditioner.low}, {model.tradeoff_conditioner.high}]")
++
++
++def save_conditional_metadata(model, config, scales):
++    if model.tradeoff_conditioner is None:
++        return
++    path = Path(config["result_dir"]) / "loss_conditional.json"
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps({
++        "init_checkpoint": str(config["init_checkpoint"]),
++        "loss_conditional": config["model"]["loss_conditional"],
++        "loss": config["loss"],
++        "rms_scales": scales,
++        "content_objective": "text_only_base_denoiser_x0_distillation",
++        "style_objective": "frozen_baseline_style_encoder_cosine",
++    }, indent=2) + "\n", encoding="utf-8")
+diff --git a/tests/test_loss_conditional.py b/tests/test_loss_conditional.py
+new file mode 100644
+index 0000000..096e05c
+--- /dev/null
++++ b/tests/test_loss_conditional.py
+@@ -0,0 +1,293 @@
++"""CPU integration checks; no datasets, CLIP downloads or CUDA required."""
++
++from copy import deepcopy
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from types import SimpleNamespace
++import sys
++import unittest
++
++import torch
++from torch import nn
++from diffusers import DDIMScheduler
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
++
++from style_salad.models.style import StyleMLP
++from style_salad.models.denoiser import HyperLoRADenoiser, InputProcess, OutputProcess
++from style_salad.models.transformer import SkipTransformer
++from salad.models.denoiser.embedding import TimestepEmbedding, PositionalEmbedding
++from style_salad.models.t2sm import Text2StylizedMotion
++from style_salad.models.tradeoff import TradeoffConditioner, load_adaptation_state, masked_latent_mse
++from style_salad.losses.losses import loss_conditional_style, loss_conditional_content, loss_style
++from style_salad.training.conditional import initialize_conditional_training
++
++
++class TinyVAE(nn.Module):
++    def encode(self, motion):
++        z = motion.reshape(motion.shape[0], -1, 4, 32).mean(dim=2)
++        return z[:, :, None, :].expand(-1, -1, 7, -1), {}
++
++    def decode(self, latent):
++        return latent.mean(dim=2).repeat_interleave(4, dim=1)
++
++
++class TinyCLIP(nn.Module):
++    def encode_text(self, texts):
++        words = torch.tensor([0.0 if not text else 1.0 for text in texts])[:, None, None]
++        return words.expand(-1, 2, 4), torch.ones(len(texts), 2, dtype=torch.bool), torch.zeros(len(texts), dtype=torch.long)
++
++
++class TinyDenoiser(nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.base = nn.Linear(32, 32).requires_grad_(False)
++        self.lora = nn.Linear(16, 32)
++        self.clip_model = TinyCLIP()
++        self.word_emb = nn.Identity()
++        self.dropout = nn.Dropout(0.75)
++
++    def forward(self, x, timesteps, text, len_mask, style=None, style_mask=None, word_emb=None, **kwargs):
++        out = self.base(x)
++        text_value = (self.clip_model.encode_text(text)[0] if word_emb is None else word_emb).mean(dim=(1, 2))
++        out = out + text_value[:, None, None, None]
++        if style is not None:
++            delta = self.lora(style)[:, None, None, :]
++            if style_mask is not None:
++                delta = delta * style_mask[:, None, None, None]
++            out = out + delta
++        return self.dropout(out), None
++
++
++def tiny_model(conditional=True, teacher=True):
++    # Use the REAL forward, conditioning, scheduler and loss implementations.
++    # Only expensive pretrained networks are replaced by small local networks.
++    model = Text2StylizedMotion.__new__(Text2StylizedMotion)
++    nn.Module.__init__(model)
++    model.device = torch.device("cpu")
++    model.config = {"text_drop": 0.0, "text_weight": 2.0, "style_weight": 1.0,
++                    "style_guidance": 0.0}
++    model.opt = SimpleNamespace(num_train_timesteps=20)
++    model.vae_opt = SimpleNamespace(latent_dim=32)
++    model.vae = TinyVAE()
++    model.style_encoder = StyleMLP({"style_dim": 16})
++    model.denoiser = TinyDenoiser()
++    model.scheduler = DDIMScheduler(num_train_timesteps=20, prediction_type="v_prediction", clip_sample=False)
++    model.tradeoff_conditioner = TradeoffConditioner(16, {}) if conditional else None
++    model.style_teacher = None
++    if conditional and teacher:
++        model.initialize_style_teacher()
++    return model.train()
++
++
++def batch():
++    return ["walk", "run", "walk", "run"], torch.randn(4, 12, 32), torch.tensor([12, 8, 12, 8]), torch.tensor([0, 0, 1, 1])
++
++
++def trainable_state(model):
++    return {name: p.detach().clone() for name, p in model.named_parameters() if p.requires_grad}
++
++
++def real_transformer_model():
++    model = tiny_model()
++    denoiser = HyperLoRADenoiser.__new__(HyperLoRADenoiser)
++    nn.Module.__init__(denoiser)
++    opt = SimpleNamespace(latent_dim=32, n_heads=4, ff_dim=64, dropout=0.1,
++                          activation="gelu", n_layers=1)
++    lora_cfg = {"class": "HyperLoRA", "style_dim": 16, "hidden_dim": 32,
++                "rank": 2, "scale": 1.0, "in_dim": 32, "out_dim": 64}
++    config = {"layer": {"film": {"lora": lora_cfg},
++                        "attention": {name: {} for name in ("skeletal", "temporal", "cross")}}}
++    denoiser.input_process = InputProcess(opt, 32)
++    denoiser.output_process = OutputProcess(opt, 32)
++    denoiser.timestep_emb = TimestepEmbedding(32)
++    denoiser.clip_model = TinyCLIP()
++    denoiser.word_emb = nn.Linear(4, 32)
++    denoiser.pos_emb = PositionalEmbedding(32, 0.1)
++    denoiser.transformer = SkipTransformer(config, opt)
++    for name, p in denoiser.named_parameters():
++        p.requires_grad_(".lora." in name)
++        if name.endswith("lora.head_B.3.weight"):
++            # Simulate nonzero trained adapters rather than a new zero-B model.
++            nn.init.normal_(p, std=0.02)
++    model.denoiser = denoiser
++    return model.train()
++
++
++class LossConditionalTests(unittest.TestCase):
++    def setUp(self):
++        torch.manual_seed(7)
++
++    def test_sampling_range_fixed_validation_and_zero_initial_residual(self):
++        conditioner = TradeoffConditioner(16, {"alpha_min": 0.2, "alpha_max": 0.8})
++        a = conditioner.resolve(128, "cpu", training=True)
++        self.assertTrue(((a >= 0.2) & (a <= 0.8)).all())
++        self.assertGreater(torch.unique(a).numel(), 1)
++        torch.testing.assert_close(conditioner.resolve(4, "cpu"), torch.full((4,), 0.5))
++        style = torch.randn(4, 16)
++        torch.testing.assert_close(conditioner(style, torch.rand(4)), style, rtol=0, atol=0)
++        for value in (-1, float("nan"), [0.5, 0.5]):
++            with self.subTest(value=value), self.assertRaises(ValueError):
++                conditioner.resolve(4, "cpu", value=value)
++
++    def test_coefficients_apply_before_reduction_and_calibration_is_unweighted(self):
++        out = {"alpha": torch.tensor([0.25, 0.75]),
++               "conditional_style_error": torch.tensor([2.0, 6.0]),
++               "conditional_content_error": torch.tensor([2.0, 6.0]),
++               "content_valid": torch.ones(2, dtype=torch.bool)}
++        self.assertEqual(loss_conditional_style({}, None, out).item(), 2.5)
++        self.assertEqual(loss_conditional_content({}, None, out).item(), 1.5)
++        out["calibrate_tradeoff"] = True
++        self.assertEqual(loss_conditional_style({}, None, out).item(), 4.0)
++        self.assertEqual(loss_conditional_content({}, None, out).item(), 4.0)
++
++    def test_endpoints_disable_the_corresponding_auxiliary_objective(self):
++        model = tiny_model()
++        out = model(*batch(), alpha=0.0)
++        self.assertEqual(loss_conditional_style({}, model, out).item(), 0.0)
++        out["alpha"] = torch.ones(4)
++        self.assertEqual(loss_conditional_content({}, model, out).item(), 0.0)
++        self.assertGreater(loss_style({}, model, out).item(), 0.0)
++
++    def test_content_mask_and_padding_do_not_bias_errors(self):
++        pred = torch.ones(2, 3, 7, 32)
++        pred[0, 2] = 1000
++        mask = torch.tensor([[True, True, False], [True, True, True]])
++        torch.testing.assert_close(masked_latent_mse(pred, torch.zeros_like(pred), mask), torch.ones(2))
++        out = {"alpha": torch.zeros(2), "conditional_content_error": torch.tensor([2.0, 999.0]),
++               "content_valid": torch.tensor([True, False])}
++        self.assertEqual(loss_conditional_content({}, None, out).item(), 2.0)
++        out["content_valid"][:] = False
++        self.assertEqual(loss_conditional_content({}, None, out).item(), 0.0)
++
++    def test_style_loss_reaches_student_and_conditioner_but_not_teacher(self):
++        model = tiny_model()
++        teacher_before = deepcopy(model.style_teacher.state_dict())
++        base_before = deepcopy(model.denoiser.base.state_dict())
++        out = model(*batch(), alpha=torch.tensor([0.2, 0.4, 0.6, 0.8]))
++        loss_conditional_style({}, model, out).backward()
++        self.assertGreater(model.denoiser.lora.weight.grad.norm().item(), 0)
++        self.assertGreater(model.tradeoff_conditioner.net[-1].weight.grad.norm().item(), 0)
++        self.assertTrue(all(p.grad is None for p in model.style_teacher.parameters()))
++        self.assertTrue(all(p.grad is None for p in model.denoiser.base.parameters()))
++        torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=0.01).step()
++        for key, value in teacher_before.items():
++            torch.testing.assert_close(model.style_teacher.state_dict()[key], value, rtol=0, atol=0)
++        for key, value in base_before.items():
++            torch.testing.assert_close(model.denoiser.base.state_dict()[key], value, rtol=0, atol=0)
++
++    def test_content_loss_reaches_student_and_conditioner(self):
++        model = tiny_model()
++        out = model(*batch(), alpha=0.3)
++        loss_conditional_content({}, model, out).backward()
++        self.assertGreater(model.denoiser.lora.weight.grad.norm().item(), 0)
++        self.assertGreater(model.tradeoff_conditioner.net[-1].weight.grad.norm().item(), 0)
++
++    def test_eval_modes_and_fixed_alpha(self):
++        model = tiny_model()
++        self.assertTrue(model.training)
++        self.assertFalse(model.denoiser.training)
++        self.assertFalse(model.vae.training)
++        self.assertFalse(model.style_teacher.training)
++        model.eval()
++        out = model(*batch())
++        torch.testing.assert_close(out["alpha"], torch.full((4,), 0.5))
++
++    def test_rejects_uninitialized_teacher_and_unpaired_batches(self):
++        with self.assertRaises(RuntimeError):
++            tiny_model(teacher=False)(*batch())
++        texts, motions, lengths, labels = batch()
++        with self.assertRaises(ValueError):
++            tiny_model()(texts[:3], motions[:3], lengths[:3], labels[:3])
++        with self.assertRaises(ValueError):
++            tiny_model()(texts, motions, lengths, torch.tensor([0, 1, 0, 1]))
++
++    def test_checkpoint_requires_learned_control_and_warm_start_requires_baseline(self):
++        old = tiny_model(conditional=False)
++        new = tiny_model(teacher=False)
++        baseline = trainable_state(old)
++        with self.assertRaises(ValueError):
++            load_adaptation_state(new, baseline)
++        load_adaptation_state(new, baseline, allow_new_conditioner=True)
++        saved = trainable_state(new)
++        self.assertTrue(any(key.startswith("tradeoff_conditioner.") for key in saved))
++        self.assertFalse(any(key.startswith("style_teacher.") for key in saved))
++        load_adaptation_state(new, saved)
++        with self.assertRaises(ValueError):
++            load_adaptation_state(old, saved)
++        with TemporaryDirectory() as folder:
++            path = Path(folder) / "baseline.ckpt"
++            torch.save(baseline, path)
++            config = {"init_checkpoint": str(path), "steps": 1,
++                      "loss": {name: {"weight": 1} for name in
++                               ("style", "conditional_style", "conditional_content")}}
++            initialize_conditional_training(new, config)
++            self.assertIsNotNone(new.style_teacher)
++            torch.save(saved, path)
++            with self.assertRaises(ValueError):
++                initialize_conditional_training(new, config)
++
++    def test_generation_uses_conditioned_style_and_preserves_style_target(self):
++        model = tiny_model().eval()
++        with torch.no_grad():
++            model.tradeoff_conditioner.net[-1].weight[:, 0] = torch.linspace(-0.5, 0.5, 16)
++        texts, motion, lengths, labels = batch()
++        ctx0 = model._prepare_sampling_context(motion, texts, lengths, lengths, 4, alpha=0.0)
++        ctx1 = model._prepare_sampling_context(motion, texts, lengths, lengths, 4, alpha=1.0)
++        torch.testing.assert_close(ctx0["style"], ctx1["style"])
++        z = torch.randn(ctx0["z_shape"])
++        timestep = ctx0["timesteps"][0]
++        with torch.no_grad():
++            p0 = model._predict_v(z, timestep, ctx0)
++            p1 = model._predict_v(z, timestep, ctx1)
++            self.assertFalse(torch.allclose(p0, p1))
++            # alpha changes the style branch only; text/unconditional CFG is fixed.
++            t0 = model._predict_v_with_scales(z, timestep, ctx0, style_weight=0)
++            t1 = model._predict_v_with_scales(z, timestep, ctx1, style_weight=0)
++            torch.testing.assert_close(t0, t1)
++
++    def test_disabled_mode_keeps_legacy_forward_and_rejects_alpha(self):
++        model = tiny_model(conditional=False)
++        self.assertTrue(model.denoiser.training)
++        out = model(*batch())
++        self.assertNotIn("alpha", out)
++        self.assertNotIn("conditional_style_error", out)
++        with self.assertRaises(ValueError):
++            model(*batch(), alpha=0.5)
++
++    def test_cpu_bfloat16_forward_and_backward(self):
++        model = tiny_model()
++        with torch.autocast("cpu", dtype=torch.bfloat16):
++            out = model(*batch(), alpha=0.4)
++            loss = loss_style({}, model, out) + loss_conditional_style({}, model, out) + loss_conditional_content({}, model, out)
++        self.assertTrue(torch.isfinite(loss))
++        loss.backward()
++        self.assertTrue(torch.isfinite(model.tradeoff_conditioner.net[-1].weight.grad).all())
++
++    def test_actual_transformer_backward_and_full_reverse_diffusion(self):
++        model = real_transformer_model()
++        data = batch()
++        out = model(*data, alpha=0.7)
++        (loss_style({}, model, out) + loss_conditional_style({}, model, out)
++         + loss_conditional_content({}, model, out)).backward()
++        self.assertGreater(model.tradeoff_conditioner.net[-1].weight.grad.norm().item(), 0)
++        self.assertTrue(all(p.grad is None for name, p in model.denoiser.named_parameters()
++                            if ".lora." not in name))
++        model.eval()
++        with torch.no_grad():
++            model.tradeoff_conditioner.net[-1].weight[:, 0] = torch.linspace(-0.5, 0.5, 16)
++            torch.manual_seed(30)
++            a, _ = model.generate(data[1], data[0], data[2], data[2],
++                                  guidance={"num_inference_steps": 4, "alpha": 0.2})
++            torch.manual_seed(30)
++            b, _ = model.generate(data[1], data[0], data[2], data[2],
++                                  guidance={"num_inference_steps": 4, "alpha": 0.8})
++        self.assertEqual(a.shape, torch.Size([4, 12, 32]))
++        self.assertTrue(torch.isfinite(a).all())
++        self.assertFalse(torch.allclose(a, b))
++        torch.testing.assert_close(a[1, 8:], torch.zeros_like(a[1, 8:]))
++
++
++if __name__ == "__main__":
++    unittest.main()
