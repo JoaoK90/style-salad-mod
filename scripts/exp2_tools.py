@@ -52,7 +52,7 @@ EXPECTED = {
 BASELINE_VALUES = {
     "epochs": 300, "save_every": 150, "checkpoint_name": "epoch_0150.ckpt", "lr": 0.0001,
     "sampler.batch_size": 64, "sampler.samples_per_style": 4,
-    "model.text_weight": 7.5, "model.style_weight": 1.5, "model.style_guidance": 0.75,
+    "model.text_weight": 7.5, "model.style_weight": 1.5, "model.style_guidance": 32,
     "loss.style.weight": 1.0, "loss.supcon.weight": 1.0, "loss.supcon.temperature": 0.07,
     "validation.enabled": True, "epoch_eval.enabled": True,
 }

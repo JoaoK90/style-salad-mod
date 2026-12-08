@@ -97,7 +97,7 @@ model:
   style_drop: 0.1
   text_weight: 7.5
   style_weight: 1.5
-  style_guidance: 0.75
+  style_guidance: 32  # gradient step size since the guidance fix (was 0.75 with the old unit-norm step)
 
 loss:
   style:

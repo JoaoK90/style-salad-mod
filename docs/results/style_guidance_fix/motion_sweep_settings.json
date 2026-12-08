@@ -1,0 +1,21 @@
+{
+  "config": "configs/exp2_baseline.yaml",
+  "checkpoint": "checkpoints/t2sm/exp2_baseline/epoch_0300.ckpt",
+  "caption": "a person walks forward",
+  "strengths": [
+    0.0,
+    2.0,
+    4.0,
+    8.0,
+    16.0,
+    32.0,
+    64.0
+  ],
+  "num_samples": 3,
+  "output_length": 120,
+  "seed": 7,
+  "num_inference_steps": 50,
+  "text_weight": 7.5,
+  "style_weight": 1.5,
+  "style_guidance_schedule": null
+}
