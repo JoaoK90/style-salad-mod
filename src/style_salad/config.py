@@ -43,3 +43,24 @@ def set_alpha(config, alpha):
     if not conditional.get("enabled", False):
         raise ValueError("--alpha requires a config with model.loss_conditional.enabled: true.")
     conditional["inference_alpha"] = alpha
+
+
+def add_style_guidance_schedule_arguments(parser):
+    """Command-line options for ``model.style_guidance_schedule`` (see models.t2sm.GuidanceSchedule)."""
+    parser.add_argument("--style_guidance_start", type=float,
+                        help="First step fraction with style guidance (0 = first, noisiest step)")
+    parser.add_argument("--style_guidance_end", type=float, help="Last step fraction with style guidance (1 = last step)")
+    parser.add_argument("--style_guidance_schedule",
+                        choices=["constant", "linear_ramp", "linear_decay", "cosine_ramp", "cosine_decay", "bell"],
+                        help="Shape of the style-guidance weight inside its window")
+
+
+def set_style_guidance_schedule(config, args):
+    """Apply the options of ``add_style_guidance_schedule_arguments`` to ``config["model"]``."""
+    overrides = {"start_frac": args.style_guidance_start, "end_frac": args.style_guidance_end,
+                 "schedule": args.style_guidance_schedule}
+    overrides = {key: value for key, value in overrides.items() if value is not None}
+    if overrides:
+        schedule = dict(config["model"].get("style_guidance_schedule") or {})
+        schedule.update(overrides)
+        config["model"]["style_guidance_schedule"] = schedule

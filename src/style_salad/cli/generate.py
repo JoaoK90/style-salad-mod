@@ -17,7 +17,9 @@ import numpy as np
 import torch
 
 from salad.utils.motion_process import recover_from_ric
-from style_salad.config import checkpoint_path, load_config, set_alpha
+from style_salad.config import (
+    add_style_guidance_schedule_arguments, checkpoint_path, load_config, set_alpha, set_style_guidance_schedule,
+)
 from style_salad.data.style100 import Dataset100STYLE
 from style_salad.evaluation.evaluators import FeatureNormalization
 from style_salad.models.checkpoints import load_checkpoint
@@ -38,7 +40,8 @@ def parse_args():
     parser.add_argument("--style_weight", type=float,
                         help="Override model.style_weight (classifier-free style guidance; 0 = text only)")
     parser.add_argument("--style_guidance", type=float,
-                        help="Override model.style_guidance (gradient style guidance; 0 = off)")
+                        help="Override model.style_guidance (gradient style guidance step size; 0 = off)")
+    add_style_guidance_schedule_arguments(parser)
     parser.add_argument("--alpha", type=float, help="Style/content preference in [0, 1] (loss-conditional models)")
     parser.add_argument("--checkpoint_path", help="Exact checkpoint path")
     parser.add_argument("--num_inference_steps", type=int, default=50, help="Reverse diffusion steps")
@@ -74,6 +77,7 @@ def main():
         if getattr(args, key) is not None:
             config["model"][key] = getattr(args, key)
     set_alpha(config, args.alpha)
+    set_style_guidance_schedule(config, args)
     if args.checkpoint_path is not None:
         config["checkpoint_path"] = args.checkpoint_path
 
@@ -124,6 +128,7 @@ def main():
         "text_weight": float(model_config.get("text_weight", 0.0)),
         "style_weight": float(model_config.get("style_weight", 0.0)),
         "style_guidance": float(model_config.get("style_guidance", 0.0)),
+        "style_guidance_schedule": model_config.get("style_guidance_schedule"),
         "alpha": model_config.get("loss_conditional", {}).get("inference_alpha"),
         "checkpoint": checkpoint_path(config),
         "output_dir": output_dir,

@@ -18,7 +18,9 @@ from tqdm import tqdm
 
 from salad.utils.motion_process import recover_from_ric
 from salad.utils.word_vectorizer import WordVectorizer
-from style_salad.config import checkpoint_path, load_config, set_alpha
+from style_salad.config import (
+    add_style_guidance_schedule_arguments, checkpoint_path, load_config, set_alpha, set_style_guidance_schedule,
+)
 from style_salad.evaluation.evaluators import (
     configured_classifier, configured_normalization, load_t2m_evaluators, renormalize, stats_paths,
 )
@@ -140,6 +142,7 @@ def parse_config():
     parser.add_argument("--alpha", type=float, help="Style/content preference (loss-conditional checkpoints)")
     parser.add_argument("--style_weight", type=float, help="Override model.style_weight")
     parser.add_argument("--style_guidance", type=float, help="Override model.style_guidance")
+    add_style_guidance_schedule_arguments(parser)
     parser.add_argument("--recompute_guided_v_pred", action="store_true",
                         help="Recompute the velocity after each style-guidance step (model.recompute_v_guided)")
     parser.add_argument("--csv_name", help="CSV file name in evaluation_dir")
@@ -152,6 +155,7 @@ def parse_config():
 
     config = load_config(args.config)
     set_alpha(config, args.alpha)
+    set_style_guidance_schedule(config, args)
     for key, value in (("style_weight", args.style_weight), ("style_guidance", args.style_guidance)):
         if value is not None:
             config["model"][key] = value

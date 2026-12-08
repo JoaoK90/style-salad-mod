@@ -10,12 +10,17 @@ style-modulated denoiser.
 Sampling (``generate``): DDIM with 3-branch classifier-free guidance
     v = v_uncond + text_weight * (v_text - v_uncond) + style_weight * (v_style - v_text)
 plus, when ``style_guidance > 0``, one gradient step per timestep that pulls the style of the
-predicted clean latent towards the reference style.
+predicted clean latent towards the reference style:
+    z <- z - style_guidance * schedule(step) * grad_z [1 - cos(StyleMLP(x0_hat) / |.|, s_ref)]
+The gradient is NOT normalized, so ``style_guidance`` sets the step size (a gradual strength)
+and ``schedule`` (``model.style_guidance_schedule``) restricts or shapes it over the steps.
 """
 import os
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Optional
+
+import math
 
 import numpy as np
 import torch
@@ -89,6 +94,7 @@ class Text2StylizedMotion(nn.Module):
         self.text_weight = config["text_weight"]
         self.style_weight = config["style_weight"]
         self.style_guidance = float(config.get("style_guidance", 0.1))
+        self.style_guidance_schedule = GuidanceSchedule.from_config(config.get("style_guidance_schedule"))
         self.recompute_v_guided = bool(config.get("recompute_v_guided", False))
         self.vae = vae
         self.style_encoder = style_encoder
@@ -305,31 +311,75 @@ class Text2StylizedMotion(nn.Module):
     @torch.no_grad()
     def sample(self, z, ctx):
         """Reverse DDIM from noise ``z`` [B, T, 7, 32], then decode -> motion [B, F, 263]."""
-        for timestep in tqdm(ctx.timesteps, desc="Reverse diffusion"):
+        num_steps = len(ctx.timesteps)
+        for step, timestep in enumerate(tqdm(ctx.timesteps, desc="Reverse diffusion")):
             v = self.predict_v(z, timestep, ctx)
-            if self.style_guidance > 0.0:
-                z = z - self._style_guidance_step(z, v, timestep, ctx)
+            weight = self.style_guidance * self.style_guidance_schedule(step, num_steps)
+            if weight > 0.0:
+                z = z - weight * self.style_guidance_gradient(z, v, timestep, ctx)
                 if self.recompute_v_guided:
                     v = self.predict_v(z, timestep, ctx)
             z = ctx.scheduler.step(v, timestep, z).prev_sample
         return self.vae.decode(z) * ctx.motion_len_mask[..., None].float()
 
-    def _style_guidance_step(self, z, v, timestep, ctx):
-        """Per-sample unit-norm gradient of the style loss w.r.t. z.
+    def style_guidance_loss(self, x0, len_mask, target_style):
+        """Per-sample cosine distance [B] between the (unit) style of ``x0`` and the unit target."""
+        style = F.normalize(self.style_encoder(x0, len_mask), dim=1)
+        return 1.0 - (style * target_style).sum(dim=1)
 
-        Note: the gradient is normalized, so ``style_guidance`` only switches the step on;
-        its value does not change the step size (it is kept in the loss for exact results).
-        The raw (unnormalized) style of the predicted x0 is compared with the unit reference style.
-        """
+    def style_guidance_gradient(self, z, v, timestep, ctx):
+        """Raw gradient of the style loss w.r.t. z, per sample (the batch losses are summed, so
+        each sample's gradient does not depend on the batch size). ``v`` is held constant."""
         batch_size = z.shape[0]
         with torch.enable_grad():
             z = z.detach().requires_grad_(True)
             valid = ctx.len_mask[..., None, None].float()
-            x0 = self._recover_x0(z, v, timestep.expand(batch_size)) * valid
-            loss = self.style_guidance * F.mse_loss(self.style_encoder(x0, ctx.len_mask), ctx.style)
-            grad = torch.autograd.grad(loss, z)[0]
-        flat = grad.view(batch_size, -1)
-        return (flat / torch.norm(flat, dim=1, keepdim=True).clamp_min(1e-6)).view_as(grad)
+            x0 = self._recover_x0(z, v.detach(), timestep.expand(batch_size)) * valid
+            loss = self.style_guidance_loss(x0, ctx.len_mask, ctx.style).sum()
+            return torch.autograd.grad(loss, z)[0]
+
+
+class GuidanceSchedule:
+    """Multiplier in [0, 1] of the style-guidance weight at each sampling step.
+
+    ``model.style_guidance_schedule`` keys (all optional):
+      start_frac, end_frac  active window as fractions of the reverse process
+                            (0 = first, noisiest step; 1 = last step); outside it the weight is 0
+      schedule              shape inside the window: constant, linear_ramp, linear_decay,
+                            cosine_ramp, cosine_decay or bell
+    """
+
+    SHAPES = {
+        "constant": lambda u: 1.0,
+        "linear_ramp": lambda u: u,
+        "linear_decay": lambda u: 1.0 - u,
+        "cosine_ramp": lambda u: 0.5 - 0.5 * math.cos(math.pi * u),
+        "cosine_decay": lambda u: 0.5 + 0.5 * math.cos(math.pi * u),
+        "bell": lambda u: math.sin(math.pi * u),
+    }
+
+    def __init__(self, start_frac=0.0, end_frac=1.0, schedule="constant"):
+        self.start, self.end = float(start_frac), float(end_frac)
+        if not 0.0 <= self.start <= self.end <= 1.0:
+            raise ValueError(f"Need 0 <= start_frac <= end_frac <= 1, got {self.start}, {self.end}.")
+        if schedule not in self.SHAPES:
+            raise ValueError(f"Unknown guidance schedule '{schedule}'. Expected one of {sorted(self.SHAPES)}.")
+        self.schedule = schedule
+
+    @classmethod
+    def from_config(cls, config):
+        config = dict(config or {})
+        unknown = set(config) - {"start_frac", "end_frac", "schedule"}
+        if unknown:
+            raise ValueError(f"Unknown style_guidance_schedule keys: {sorted(unknown)}.")
+        return cls(**config)
+
+    def __call__(self, step, num_steps):
+        frac = 0.0 if num_steps <= 1 else step / (num_steps - 1)
+        if frac < self.start or frac > self.end:
+            return 0.0
+        local = 1.0 if self.end == self.start else (frac - self.start) / (self.end - self.start)
+        return float(self.SHAPES[self.schedule](local))
 
 
 def film_lora_config(denoiser_config):

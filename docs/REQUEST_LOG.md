@@ -1,0 +1,8 @@
+# Request log
+
+One line per request from João, with what was done. Newest last.
+
+| Date | Request | Done |
+|---|---|---|
+| 2026-12-08 | Push the rewritten code as-is to a new branch | Branch `code-rewrite`, commit `bb25d15`: rewritten `src/style_salad`, `tests/`, `scripts/style_interp.py`, `pyproject.toml` (verified identical outputs, see the rewrite review) |
+| 2026-12-08 | Fix the style-guidance bugs, no flags | Loss is now `1 - cos(normalize(StyleMLP(x0_hat)), s_ref)` per sample; the gradient is no longer normalized, so `style_guidance` is a real step size (it used to cancel out); per-step schedule restored as `model.style_guidance_schedule` (`start_frac`, `end_frac`, `schedule`) and `--style_guidance_start/_end/_schedule` in generate/evaluate; tests in `tests/test_style_guidance.py` |

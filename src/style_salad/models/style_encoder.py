@@ -7,8 +7,7 @@ VAE_LATENT_DIM = 32
 class StyleMLP(nn.Module):
     """A per-token MLP followed by a masked mean over time and the 7 latent body parts.
 
-    The output is NOT normalized; callers apply ``F.normalize`` where they need a unit vector
-    (style guidance deliberately compares the raw output with a normalized target).
+    The output is NOT normalized; callers apply ``F.normalize`` where they need a unit vector.
 
     Config keys: ``style_dim``. Other keys in the experiment YAML files
     (``class``, ``dropout``, ``num_layers``, ``block``) are not used.
