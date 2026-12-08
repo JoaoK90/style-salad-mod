@@ -1,455 +1,177 @@
-from typing import List
+"""Motion generation metrics: FID, style recognition accuracy (SRA), R-precision, foot skating.
 
-import torch
-from torch import Tensor
-from torchmetrics import Metric
-
+``TestSetMetrics`` accumulates the test-set evaluation batch by batch (SMooDi protocol).
+"""
 import numpy as np
-import scipy
+import scipy.linalg
+import torch
 from scipy.ndimage import uniform_filter1d
 
 
-def euclidean_distance_matrix(matrix1, matrix2):
-    """
-    Params:
-    -- matrix1: N1 x D
-    -- matrix2: N2 x D
-    Returns:
-    -- dist: N1 x N2
-    dist[i, j] == distance(matrix1[i], matrix2[j])
-    """
-    assert matrix1.shape[1] == matrix2.shape[1]
-    d1 = -2 * torch.mm(matrix1, matrix2.T)  # shape (num_test, num_train)
-    d2 = torch.sum(torch.square(matrix1), axis=1,
-                   keepdims=True)  # shape (num_test, 1)
-    d3 = torch.sum(torch.square(matrix2), axis=1)  # shape (num_train, )
-    dists = torch.sqrt(d1 + d2 + d3)  # broadcasting
-    return dists
+def activation_statistics(activations):
+    """[N, D] -> (mean [D], covariance [D, D])."""
+    return np.mean(activations, axis=0), np.cov(activations, rowvar=False)
 
 
-def calculate_skating_ratio(motions):
-    thresh_height = 0.05 # 10
-    fps = 20.0
-    thresh_vel = 0.50 # 20 cm /s 
-    avg_window = 5 # frames
-
-    batch_size = motions.shape[0]
-    # 10 left, 11 right foot. XZ plane, y up
-    # motions [bs, 22, 3, max_len]
-    verts_feet = motions[:, [10, 11], :, :].detach().cpu().numpy()  # [bs, 2, 3, max_len]
-    verts_feet_plane_vel = np.linalg.norm(verts_feet[:, :, [0, 2], 1:] - verts_feet[:, :, [0, 2], :-1],  axis=2) * fps  # [bs, 2, max_len-1]
-    # [bs, 2, max_len-1]
-    vel_avg = uniform_filter1d(verts_feet_plane_vel, axis=-1, size=avg_window, mode='constant', origin=0)
-
-    verts_feet_height = verts_feet[:, :, 1, :]  # [bs, 2, max_len]
-    # If feet touch ground in agjecent frames
-    feet_contact = np.logical_and((verts_feet_height[:, :, :-1] < thresh_height), (verts_feet_height[:, :, 1:] < thresh_height))  # [bs, 2, max_len - 1]
-    # skate velocity
-    skate_vel = feet_contact * vel_avg
-
-    # it must both skating in the current frame
-    skating = np.logical_and(feet_contact, (verts_feet_plane_vel > thresh_vel))
-    # and also skate in the windows of frames
-    skating = np.logical_and(skating, (vel_avg > thresh_vel))
-
-    # Both feet slide
-    skating = np.logical_or(skating[:, 0, :], skating[:, 1, :]) # [bs, max_len -1]
-    skating_ratio = np.sum(skating, axis=1) / skating.shape[1]
-    
-    return skating_ratio, skate_vel
-
-
-def calculate_top_k(mat, top_k):
-    size = mat.shape[0]
-    gt_mat = (torch.unsqueeze(torch.arange(size),
-                              1).to(mat.device).repeat_interleave(size, 1))
-    bool_mat = mat == gt_mat
-    correct_vec = False
-    top_k_list = []
-    for i in range(top_k):
-        #         print(correct_vec, bool_mat[:, i])
-        correct_vec = correct_vec | bool_mat[:, i]
-        # print(correct_vec)
-        top_k_list.append(correct_vec[:, None])
-    top_k_mat = torch.cat(top_k_list, dim=1)
-    return top_k_mat
-
-
-def topk_accuracy(outputs, labels, topk=(1,3,5)):
-    """
-    Compute the top-k accuracy for the given outputs and labels.
-
-    :param outputs: Tensor of model outputs, shape [batch_size, num_classes]
-    :param labels: Tensor of labels, shape [batch_size]
-    :param topk: Tuple of k values for which to compute top-k accuracy
-    :return: List of top-k accuracies for each k in topk
-    """
-    maxk = max(topk)
-    
-    batch_size = labels.size(0)
-    outputs = outputs.squeeze()
-    # Get the top maxk indices along the last dimension (num_classes)
-    _, pred = outputs.topk(maxk, 1, True, True)
-
-    pred = pred.t()
-
-    # Check if the labels are in the top maxk predictions
-    correct = pred.eq(labels.view(1, -1).expand_as(pred))
-
-    # Compute accuracy for each k
-    accuracies = []
-    for k in topk:
-        correct_k = correct[:k].reshape(-1).float().sum(0, keepdim=True)
-        accuracies.append(correct_k.mul_(100.0 / batch_size))
-    return accuracies
-
-
-def calculate_activation_statistics_np(activations):
-    """
-    Params:
-    -- activation: num_samples x dim_feat
-    Returns:
-    -- mu: dim_feat
-    -- sigma: dim_feat x dim_feat
-    """
-    mu = np.mean(activations, axis=0)
-    cov = np.cov(activations, rowvar=False)
-    return mu, cov
-
-
-def calculate_frechet_distance_np(mu1, sigma1, mu2, sigma2, eps=1e-6):
-    """Numpy implementation of the Frechet Distance.
-    The Frechet distance between two multivariate Gaussians X_1 ~ N(mu_1, C_1)
-    and X_2 ~ N(mu_2, C_2) is
-            d^2 = ||mu_1 - mu_2||^2 + Tr(C_1 + C_2 - 2*sqrt(C_1*C_2)).
-    Stable version by Dougal J. Sutherland.
-    Params:
-    -- mu1   : Numpy array containing the activations of a layer of the
-               inception net (like returned by the function 'get_predictions')
-               for generated samples.
-    -- mu2   : The sample mean over activations, precalculated on an
-               representative data set.
-    -- sigma1: The covariance matrix over activations for generated samples.
-    -- sigma2: The covariance matrix over activations, precalculated on an
-               representative data set.
-    Returns:
-    --   : The Frechet Distance.
-    """
-
-    mu1 = np.atleast_1d(mu1)
-    mu2 = np.atleast_1d(mu2)
-
-    sigma1 = np.atleast_2d(sigma1)
-    sigma2 = np.atleast_2d(sigma2)
-
-    assert (mu1.shape == mu2.shape
-            ), "Training and test mean vectors have different lengths"
-    assert (sigma1.shape == sigma2.shape
-            ), "Training and test covariances have different dimensions"
-
+def frechet_distance(mu1, sigma1, mu2, sigma2, eps=1e-6):
+    """Frechet distance between N(mu1, sigma1) and N(mu2, sigma2) (stable version by D. Sutherland)."""
+    mu1, mu2 = np.atleast_1d(mu1), np.atleast_1d(mu2)
+    sigma1, sigma2 = np.atleast_2d(sigma1), np.atleast_2d(sigma2)
+    if mu1.shape != mu2.shape or sigma1.shape != sigma2.shape:
+        raise ValueError("The two distributions have different dimensions.")
     diff = mu1 - mu2
-    # Product might be almost singular
     covmean, _ = scipy.linalg.sqrtm(sigma1.dot(sigma2), disp=False)
     if not np.isfinite(covmean).all():
-        msg = ("fid calculation produces singular product; "
-               "adding %s to diagonal of cov estimates") % eps
-        print(msg)
+        print(f"fid calculation produces singular product; adding {eps} to diagonal of cov estimates")
         offset = np.eye(sigma1.shape[0]) * eps
         covmean = scipy.linalg.sqrtm((sigma1 + offset).dot(sigma2 + offset))
-
-    # Numerical error might give slight imaginary component
+    # Numerical error might give a slight imaginary component.
     if np.iscomplexobj(covmean):
         if not np.allclose(np.diagonal(covmean).imag, 0, atol=1e-3):
-            m = np.max(np.abs(covmean.imag))
-            raise ValueError("Imaginary component {}".format(m))
-            # print("Imaginary component {}".format(m))
+            raise ValueError(f"Imaginary component {np.max(np.abs(covmean.imag))}")
         covmean = covmean.real
-    tr_covmean = np.trace(covmean)
-
-    return diff.dot(diff) + np.trace(sigma1) + np.trace(
-        sigma2) - 2 * tr_covmean
+    return diff.dot(diff) + np.trace(sigma1) + np.trace(sigma2) - 2 * np.trace(covmean)
 
 
-def calculate_diversity_np(activation, diversity_times):
-    assert len(activation.shape) == 2
-    assert activation.shape[0] > diversity_times
-    num_samples = activation.shape[0]
-
-    first_indices = np.random.choice(num_samples,
-                                     diversity_times,
-                                     replace=False)
-    second_indices = np.random.choice(num_samples,
-                                      diversity_times,
-                                      replace=False)
-    dist = scipy.linalg.norm(activation[first_indices] -
-                             activation[second_indices],
-                             axis=1)
-    return dist.mean()
+def fid(real, generated):
+    """FID between two [N, D] embedding sets."""
+    return frechet_distance(*activation_statistics(real), *activation_statistics(generated))
 
 
-class TM2TMetrics(Metric):
-    full_state_update = True
-
-    def __init__(self,
-                 top_k=3,
-                 R_size=32,
-                 diversity_times=3,
-                 dist_sync_on_step=True,
-                 **kwargs):
-        super().__init__(dist_sync_on_step=dist_sync_on_step)
-
-        self.name = "matching, fid, and diversity scores"
-
-        self.top_k = top_k
-        self.R_size = R_size
-        self.diversity_times = diversity_times
-
-        self.add_state("count", default=torch.tensor(0), dist_reduce_fx="sum")
-        self.add_state("count_seq",
-                       default=torch.tensor(0),
-                       dist_reduce_fx="sum")
-
-        self.metrics = []
-        # Matching scores
-        self.add_state("Matching_score",
-                       default=torch.tensor(0.0),
-                       dist_reduce_fx="sum")
-        self.add_state("gt_Matching_score",
-                       default=torch.tensor(0.0),
-                       dist_reduce_fx="sum")
-        
-        self.Matching_metrics = ["Matching_score", "gt_Matching_score"]
-        for k in range(1, top_k + 1):
-            self.add_state(
-                f"R_precision_top_{str(k)}",
-                default=torch.tensor(0.0),
-                dist_reduce_fx="sum",
-            )
-            self.Matching_metrics.append(f"R_precision_top_{str(k)}")
-        for k in range(1, top_k + 1):
-            self.add_state(
-                f"gt_R_precision_top_{str(k)}",
-                default=torch.tensor(0.0),
-                dist_reduce_fx="sum",
-            )
-            self.Matching_metrics.append(f"gt_R_precision_top_{str(k)}")
-
-        self.metrics.extend(self.Matching_metrics)
-
-        # Fid
-        self.add_state("FID", default=torch.tensor(0.0), dist_reduce_fx="sum")
-        self.metrics.append("FID")
-
-        # SRA
-        self.add_state("SRA", default=torch.tensor(0.0), dist_reduce_fx="sum")
-        self.metrics.append("SRA")
-        self.add_state("SRA_3", default=torch.tensor(0.0), dist_reduce_fx="sum")
-        self.metrics.append("SRA_3")
-        self.add_state("SRA_5", default=torch.tensor(0.0), dist_reduce_fx="sum")
-        self.metrics.append("SRA_5")
-
-        #skate_ratio
-        self.add_state("skate_ratio", default=torch.tensor(0.0), dist_reduce_fx="sum")
-        self.metrics.append("skate_ratio")
+def fid_and_sra(real, generated, correct, count):
+    """Checked FID over all embeddings and top-1 SRA in percent."""
+    real = np.asarray(real, dtype=np.float64)
+    generated = np.asarray(generated, dtype=np.float64)
+    if real.ndim != 2 or real.shape != generated.shape or len(real) < 2:
+        raise ValueError("Expected matching N x D embedding arrays, with N >= 2.")
+    if not np.isfinite(real).all() or not np.isfinite(generated).all():
+        raise FloatingPointError("Nonfinite evaluation embeddings.")
+    if count != len(real) or not 0 <= correct <= count:
+        raise ValueError("SRA and FID sample counts disagree.")
+    value = float(fid(real, generated))
+    if not np.isfinite(value) or value < -1e-3:
+        raise FloatingPointError(f"Invalid FID: {value}")
+    return {"SRA": 100.0 * correct / count, "FID": max(0.0, value)}
 
 
-        #inference_time
-        self.add_state("Inference_time", default=torch.tensor(0.0), dist_reduce_fx="sum")
-        self.metrics.append("Inference_time")
-
-        #tmr for text-motion similarity
-        # self.add_state("Text-Sim", default=torch.tensor(0.0), dist_reduce_fx="sum")
-
-        # Diversity
-        self.add_state("Diversity",
-                       default=torch.tensor(0.0),
-                       dist_reduce_fx="sum")
-        self.add_state("gt_Diversity",
-                       default=torch.tensor(0.0),
-                       dist_reduce_fx="sum")
-        self.metrics.extend(["Diversity", "gt_Diversity"])
-
-        # chached batches
-        self.add_state("text_embeddings", default=[], dist_reduce_fx=None)
-        self.add_state("recmotion_embeddings", default=[], dist_reduce_fx=None)
-        self.add_state("gtmotion_embeddings", default=[], dist_reduce_fx=None)
-
-        self.add_state("predicted", default=[], dist_reduce_fx=None)
-        self.add_state("label", default=[], dist_reduce_fx=None)
-
-        # self.add_state("lat_tmr_t", default=[], dist_reduce_fx=None)
-        # self.add_state("lat_tmr_m", default=[], dist_reduce_fx=None)
-
-        self.add_state("joints_rst", default=[], dist_reduce_fx=None)
-
-        self.add_state("time", default=[], dist_reduce_fx=None)
+def topk_accuracy(logits, labels, topk=(1, 3, 5)):
+    """Percentages of samples whose label is among the k best logits, one [1] tensor per k."""
+    _, predicted = logits.squeeze().topk(max(topk), 1, True, True)
+    correct = predicted.t().eq(labels.view(1, -1).expand_as(predicted.t()))
+    return [correct[:k].reshape(-1).float().sum(0, keepdim=True).mul_(100.0 / labels.size(0)) for k in topk]
 
 
-    def compute(self, sanity_flag=False):
-        self.Matching_score.zero_()
-        self.gt_Matching_score.zero_()
-        count = self.count.item()
-        count_seq = self.count_seq.item()
-
-        # init metrics
-        metrics = {metric: getattr(self, metric) for metric in self.metrics}
-
-        # if in sanity check stage then jump
-        if sanity_flag:
-            return metrics
-
-        # cat all embeddings
-        shuffle_idx = torch.randperm(count_seq)
-        all_texts = torch.cat(self.text_embeddings, dim=0).cpu()[shuffle_idx, :]
-        all_genmotions = torch.cat(self.recmotion_embeddings, dim=0).cpu()[shuffle_idx, :]
-        all_gtmotions = torch.cat(self.gtmotion_embeddings, dim=0).cpu()[shuffle_idx, :]
-
-    
-        all_joints_rst = self.joints_rst
-
-        all_predicted = torch.cat(self.predicted, dim=0).cpu()[shuffle_idx, :]
-        
-        all_label = torch.cat(self.label, dim=0).cpu()[shuffle_idx]
+def skating_ratio(joints):
+    """joints [B, 22, 3, F] (y up) -> fraction of frames where a grounded foot slides, per sample."""
+    fps, height_threshold, velocity_threshold, window = 20.0, 0.05, 0.50, 5
+    feet = joints[:, [10, 11], :, :].detach().cpu().numpy()  # left and right foot: [B, 2, 3, F]
+    velocity = np.linalg.norm(feet[:, :, [0, 2], 1:] - feet[:, :, [0, 2], :-1], axis=2) * fps
+    mean_velocity = uniform_filter1d(velocity, axis=-1, size=window, mode="constant", origin=0)
+    height = feet[:, :, 1, :]
+    contact = (height[:, :, :-1] < height_threshold) & (height[:, :, 1:] < height_threshold)
+    skating = contact & (velocity > velocity_threshold) & (mean_velocity > velocity_threshold)
+    skating = skating[:, 0, :] | skating[:, 1, :]  # either foot
+    return np.sum(skating, axis=1) / skating.shape[1]
 
 
-        all_time_list = self.time
-        # Compute r-precision
-
-        assert count_seq > self.R_size
-        top_k_mat = torch.zeros((self.top_k, ))
-        for i in range(count_seq // self.R_size):
-            # [bs=32, 1*256]
-            group_texts = all_texts[i * self.R_size:(i + 1) * self.R_size]
-            # [bs=32, 1*256]
-            group_motions = all_genmotions[i * self.R_size:(i + 1) *
-                                           self.R_size]
-            # dist_mat = pairwise_euclidean_distance(group_texts, group_motions)
-            # [bs=32, 32]
-            dist_mat = euclidean_distance_matrix(group_texts,
-                                                 group_motions).nan_to_num()
-            # print(dist_mat[:5])
-            self.Matching_score += dist_mat.trace()
-            argsmax = torch.argsort(dist_mat, dim=1)
-
-            top_k_mat += calculate_top_k(argsmax, top_k=self.top_k).sum(axis=0)
-
-        R_count = count_seq // self.R_size * self.R_size
-        metrics["Matching_score"] = self.Matching_score / R_count
-        for k in range(self.top_k):
-            metrics[f"R_precision_top_{str(k+1)}"] = top_k_mat[k] / R_count
-
-        # Compute r-precision with gt
-        assert count_seq > self.R_size
-        top_k_mat = torch.zeros((self.top_k, ))
-        for i in range(count_seq // self.R_size):
-            # [bs=32, 1*256]
-            group_texts = all_texts[i * self.R_size:(i + 1) * self.R_size]
-            # [bs=32, 1*256]
-            group_motions = all_gtmotions[i * self.R_size:(i + 1) *
-                                          self.R_size]
-            # [bs=32, 32]
-            dist_mat = euclidean_distance_matrix(group_texts,
-                                                 group_motions).nan_to_num()
-            # match score
-            self.gt_Matching_score += dist_mat.trace()
-            argsmax = torch.argsort(dist_mat, dim=1)
-            top_k_mat += calculate_top_k(argsmax, top_k=self.top_k).sum(axis=0)
-        metrics["gt_Matching_score"] = self.gt_Matching_score / R_count
-        for k in range(self.top_k):
-            metrics[f"gt_R_precision_top_{str(k+1)}"] = top_k_mat[k] / R_count
-
-        # tensor -> numpy for FID
-        all_genmotions = all_genmotions.numpy()
-        all_gtmotions = all_gtmotions.numpy()
-
-        # Compute fid
-        mu, cov = calculate_activation_statistics_np(all_genmotions)
-        # gt_mu, gt_cov = calculate_activation_statistics_np(all_gtmotions)
-        gt_mu, gt_cov = calculate_activation_statistics_np(all_gtmotions)
-        metrics["FID"] = calculate_frechet_distance_np(gt_mu, gt_cov, mu, cov)
-
-        # Compute skate_ratio
-        # motions [bs, 22, 3, max_len]
-        skate_ratio_sum = 0.0
-        for index in range(0,len(all_joints_rst)):
-            # joints = all_joints_rst[index]
-            skate_ratio, skate_vel = calculate_skating_ratio(all_joints_rst[index].permute(0, 2, 3, 1))
-            skate_ratio_sum += skate_ratio.mean()
-        
-        # skate_ratio, skate_vel = calculate_skating_ratio(all_joints_rst.permute(0, 2, 3, 1))
-        metrics["skate_ratio"] = skate_ratio_sum / len(all_joints_rst)
-
-        # similarity_score = get_score_matrix(all_lat_tmr_t, all_lat_tmr_m).cpu()
-        # metrics["Text-Sim"] = similarity_score.mean()
-        output = topk_accuracy(all_predicted,all_label)
-        metrics["SRA_3"] = output[1]
-        metrics["SRA_5"] = output[2]
-        metrics["SRA"] = output[0]#calculate_SRA(all_predicted.numpy(), all_label.numpy())
+def diversity(activations, times):
+    """Mean distance between ``times`` random pairs of embeddings (numpy RNG)."""
+    first = np.random.choice(len(activations), times, replace=False)
+    second = np.random.choice(len(activations), times, replace=False)
+    return scipy.linalg.norm(activations[first] - activations[second], axis=1).mean()
 
 
-        #inference_time
-        all_time = 0.0
-
-        for index in range(0,len(all_time_list)):
-            # joints = all_joints_rst[index]
-            all_time += all_time_list[index]
-        print("all_time",all_time)
-        metrics["Inference_time"] = all_time / len(all_time_list)
+def euclidean_distance_matrix(a, b):
+    """[N1, D], [N2, D] -> [N1, N2] Euclidean distances."""
+    d1 = -2 * torch.mm(a, b.T)
+    d2 = torch.sum(torch.square(a), axis=1, keepdims=True)
+    d3 = torch.sum(torch.square(b), axis=1)
+    return torch.sqrt(d1 + d2 + d3)
 
 
-        # Compute diversity
-        self.diversity_times = 20
-        assert count_seq > self.diversity_times
-        metrics["Diversity"] = calculate_diversity_np(all_genmotions,
-                                                      self.diversity_times)
-        metrics["gt_Diversity"] = calculate_diversity_np(
-            all_gtmotions, self.diversity_times)
-
-        return {**metrics}
-
-    def update(
-        self,
-        text_embeddings: Tensor,
-        recmotion_embeddings: Tensor,
-        gtmotion_embeddings: Tensor,
-        lengths: List[int],
-        predicted: Tensor,
-        label: Tensor,
-
-        # lat_tmr_m: Tensor,
-        # lat_tmr_t: Tensor,
-        joints_rst: Tensor,
-        time:Tensor,
-    ):
-        self.count += sum(lengths)
-        self.count_seq += len(lengths)
-
-        # [bs, nlatent*ndim] <= [bs, nlatent, ndim]
-        text_embeddings = torch.flatten(text_embeddings, start_dim=1).detach()
-        recmotion_embeddings = torch.flatten(recmotion_embeddings,
-                                             start_dim=1).detach()
-        gtmotion_embeddings = torch.flatten(gtmotion_embeddings,
-                                            start_dim=1).detach()
-
-        # lat_tmr_m = torch.flatten(lat_tmr_m.unsqueeze(0),
-        #                                     start_dim=1).detach()
-        
-        # lat_tmr_t = torch.flatten(lat_tmr_t.unsqueeze(0),
-        #                                     start_dim=1).detach()
+def r_precision(texts, motions, group_size, top_k):
+    """Matching score sum and top-k hit counts over consecutive groups of ``group_size`` pairs."""
+    score = torch.zeros(())
+    hits = torch.zeros((top_k,))
+    for start in range(0, len(texts) // group_size * group_size, group_size):
+        distances = euclidean_distance_matrix(texts[start:start + group_size],
+                                              motions[start:start + group_size]).nan_to_num()
+        score += distances.trace()
+        ranking = torch.argsort(distances, dim=1)
+        matches = ranking == torch.arange(group_size)[:, None]
+        hits += torch.cumsum(matches[:, :top_k], dim=1).bool().sum(dim=0)
+    return score, hits
 
 
-        # predicted = predicted.unsqueeze(0).unsqueeze(0)
-        # label = label.unsqueeze(0).unsqueeze(0)
+# Column order of the evaluation CSV.
+METRIC_NAMES = (
+    "Matching_score", "gt_Matching_score",
+    "R_precision_top_1", "R_precision_top_2", "R_precision_top_3",
+    "gt_R_precision_top_1", "gt_R_precision_top_2", "gt_R_precision_top_3",
+    "FID", "SRA", "SRA_3", "SRA_5", "skate_ratio", "Inference_time", "Diversity", "gt_Diversity",
+)
 
- 
-        # store all texts and motions
-        self.text_embeddings.append(text_embeddings)
-        self.recmotion_embeddings.append(recmotion_embeddings)
-        self.gtmotion_embeddings.append(gtmotion_embeddings)
-        self.predicted.append(predicted)
-        self.label.append(label)
-        
-        # print("time:::",time)
-        self.joints_rst.append(joints_rst)
 
-        self.time.append(time)
+class TestSetMetrics:
+    """Accumulates the per-batch outputs of the test-set evaluation; ``compute`` derives the metrics.
+
+    ``compute`` draws random numbers (R-precision groups with the Torch CPU generator, diversity
+    pairs with NumPy), so its result is cached until the next ``update``.
+    """
+
+    GROUP_SIZE = 32
+    TOP_K = 3
+    DIVERSITY_TIMES = 20
+
+    def __init__(self):
+        self.text, self.generated, self.real = [], [], []
+        self.logits, self.labels, self.joints, self.seconds = [], [], [], []
+        self._result = None
+
+    def update(self, text, generated, real, logits, labels, joints, seconds):
+        """Embeddings [B, ...] (flattened here), style logits [B, C], labels [B],
+        generated joints [B, F, 22, 3] and the generation time of the batch."""
+        self.text.append(text.flatten(1))
+        self.generated.append(generated.flatten(1))
+        self.real.append(real.flatten(1))
+        self.logits.append(logits)
+        self.labels.append(labels)
+        self.joints.append(joints)
+        self.seconds.append(seconds)
+        self._result = None
+
+    def compute(self):
+        if self._result is None:
+            self._result = self._compute()
+        return self._result
+
+    def _compute(self):
+        count = sum(len(batch) for batch in self.text)
+        if count <= self.GROUP_SIZE or count <= self.DIVERSITY_TIMES:
+            raise ValueError(f"Too few test samples for the metrics: {count}")
+        shuffle = torch.randperm(count)
+        texts = torch.cat(self.text).cpu()[shuffle]
+        generated = torch.cat(self.generated).cpu()[shuffle]
+        real = torch.cat(self.real).cpu()[shuffle]
+        logits = torch.cat(self.logits).cpu()[shuffle]
+        labels = torch.cat(self.labels).cpu()[shuffle]
+
+        metrics = {}
+        pairs = count // self.GROUP_SIZE * self.GROUP_SIZE
+        for prefix, motions in (("", generated), ("gt_", real)):
+            score, hits = r_precision(texts, motions, self.GROUP_SIZE, self.TOP_K)
+            metrics[f"{prefix}Matching_score"] = score / pairs
+            for k in range(self.TOP_K):
+                metrics[f"{prefix}R_precision_top_{k + 1}"] = hits[k] / pairs
+        generated, real = generated.numpy(), real.numpy()
+        metrics["FID"] = fid(real, generated)
+        metrics["SRA"], metrics["SRA_3"], metrics["SRA_5"] = topk_accuracy(logits, labels)
+        metrics["skate_ratio"] = sum(skating_ratio(joints.permute(0, 2, 3, 1)).mean()
+                                     for joints in self.joints) / len(self.joints)
+        total_seconds = sum(self.seconds)
+        print("all_time", total_seconds)
+        metrics["Inference_time"] = total_seconds / len(self.seconds)
+        metrics["Diversity"] = diversity(generated, self.DIVERSITY_TIMES)
+        metrics["gt_Diversity"] = diversity(real, self.DIVERSITY_TIMES)
+        return {name: metrics[name] for name in METRIC_NAMES}
+

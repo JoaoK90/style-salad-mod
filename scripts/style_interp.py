@@ -20,16 +20,28 @@ Output in artifacts/hti_inference/interp_<A>-<B>_<caption>/:
 import argparse
 import csv
 import json
-import math
 import os
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-import numpy as np
-import torch
-import torch.nn.functional as F
-import yaml
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+
+from salad.utils.motion_process import recover_from_ric  # noqa: E402
+from style_salad.config import load_config, set_alpha  # noqa: E402
+from style_salad.data.style100 import Dataset100STYLE  # noqa: E402
+from style_salad.evaluation.evaluators import (  # noqa: E402
+    FeatureNormalization, configured_classifier, configured_normalization,
+)
+from style_salad.models.checkpoints import load_checkpoint  # noqa: E402
+from style_salad.models.t2sm import Text2StylizedMotion  # noqa: E402
 
 
 def parse_args(argv=None):
@@ -37,7 +49,8 @@ def parse_args(argv=None):
     p.add_argument("--config", default="configs/exp2_baseline.yaml")
     p.add_argument("--checkpoints", nargs="+", required=True, help="label=checkpoint path")
     p.add_argument("--style_a", default="031871", help="Motion ID of a clip of style A (031871 = Drunk)")
-    p.add_argument("--style_b", default="034114", help="Motion ID of a clip of style B (034114 = Neutral, 035071 = Quail)")
+    p.add_argument("--style_b", default="034114",
+                   help="Motion ID of a clip of style B (034114 = Neutral, 035071 = Quail)")
     p.add_argument("--endpoint", choices=["centroid", "reference"], default="centroid",
                    help="centroid: mean of all clips of the style; reference: only the given clip")
     p.add_argument("--mode", choices=["slerp", "lerp"], default="slerp",
@@ -74,7 +87,7 @@ def make_path(a, b, ts, mode):
 # ---------------------------------------------------------------- model
 @torch.no_grad()
 def embed_windows(model, windows, seed, batch_size=32):
-    """windows: list of tensors [T_i, 263] (normalized). Returns normalized s [N, D]."""
+    """windows: list of tensors [T_i, 263] (normalized). Returns unit style vectors s [N, D]."""
     torch.manual_seed(seed)  # the VAE encoder samples z; same seed = same z
     out = []
     for start in range(0, len(windows), batch_size):
@@ -83,32 +96,26 @@ def embed_windows(model, windows, seed, batch_size=32):
         motion = torch.zeros(len(chunk), int(lengths.max()), chunk[0].shape[1], device=model.device)
         for i, w in enumerate(chunk):
             motion[i, :w.shape[0]] = w.to(model.device)
-        latent, mask = model._encode_motion_latent(motion, lengths)
-        out.append(model._extract_style_embedding(latent, mask).float())
+        out.append(model.encode_style(motion, lengths).float())
     return torch.cat(out)
 
 
-def generate_path(model, ref_window, path, caption, length, num_inference_steps, seed, alpha=None):
+@torch.no_grad()
+def generate_path(model, ref_window, path, caption, length, num_inference_steps, seed):
     """Generates one motion per row of `path` (style embeddings), with the same caption and noise."""
     device = model.device
     steps = path.shape[0]
     motion = ref_window.unsqueeze(0).repeat(steps, 1, 1).to(device)
     style_lengths = torch.full((steps,), ref_window.shape[0], dtype=torch.long, device=device)
     gen_lengths = torch.full((steps,), length, dtype=torch.long, device=device)
-    conditional = getattr(model, "tradeoff_conditioner", None) is not None
-    ctx = model._prepare_sampling_context(motion, [caption] * steps, gen_lengths, style_lengths,
-                                          num_inference_steps=num_inference_steps,
-                                          alpha=alpha if conditional else None)
+    ctx = model.prepare_sampling(motion, [caption] * steps, gen_lengths, style_lengths, num_inference_steps)
     style = path.to(device=device, dtype=torch.float32)
-    ctx["style"] = style  # target of the style guidance
-    with torch.no_grad():
-        ctx["conditioned_style"] = model.tradeoff_conditioner(style, ctx["alpha"]) if conditional else style
-    shape = [int(x) for x in ctx["z_shape"]]
+    conditioned_style, _ = model.condition_style(style)
+    ctx = replace(ctx, style=style, conditioned_style=conditioned_style)  # style guidance targets the path too
     generator = torch.Generator().manual_seed(seed)
-    z = torch.randn([1] + shape[1:], generator=generator).to(device) * model.scheduler.init_noise_sigma
+    z = torch.randn((1, *ctx.z_shape[1:]), generator=generator).to(device) * model.scheduler.init_noise_sigma
     z = z.repeat(steps, 1, 1, 1)  # same noise for every step: only the style changes
-    features, _ = model._generate_from_noise_with_step_guidance(z, ctx, {"num_inference_steps": num_inference_steps})
-    return features.detach().float(), gen_lengths
+    return model.sample(z, ctx).float(), gen_lengths
 
 
 def path_metrics(ts, probs, cls_a, cls_b, cos_a, cos_b, joints):
@@ -163,57 +170,45 @@ def slug(text):
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
 
+def write_csv(path, rows):
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main(argv=None):
     args = parse_args(argv)
-    from style_salad.data.dataset import Dataset100STYLE
-    from style_salad.evaluation.evaluator_wrapper import StyleClassification
-    from style_salad.experiments.get_teaser_current import find_index_by_motion_id, get_eval_window
-    from style_salad.models.t2sm import Text2StylizedMotion
-    from style_salad.models.tradeoff import load_adaptation_state
-    from style_salad.training.epoch_eval import classifier_labels
-    from style_salad.utils.motion import recover_from_ric
-
     if not torch.cuda.is_available():
         print("WARNING: no CUDA; running on the CPU (slow).")
-    config = yaml.safe_load(Path(args.config).read_text())
-    model_cfg = dict(config["model"])
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    config = load_config(args.config)
     if args.style_guidance is not None:
-        model_cfg["style_guidance"] = args.style_guidance
-    if args.alpha is not None:
-        if not model_cfg.get("loss_conditional", {}).get("enabled", False):
-            raise SystemExit("--alpha needs a config with model.loss_conditional.enabled: true")
-        model_cfg["loss_conditional"] = dict(model_cfg["loss_conditional"], inference_alpha=args.alpha)
+        config["model"]["style_guidance"] = args.style_guidance
+    set_alpha(config, args.alpha)
 
-    model = Text2StylizedMotion(model_cfg).to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
-    model.eval().requires_grad_(False)
-    device = model.device
+    model = Text2StylizedMotion.from_config(config["model"], device)
+    # Only eval mode: the parameters stay trainable so that load_checkpoint can check that
+    # every checkpoint is complete. Nothing here computes parameter gradients.
+    model.eval()
 
     ds = Dataset100STYLE(config["dataset_style"])
-    mean = torch.tensor(np.load(config["dataset_style"]["mean_path"]), dtype=torch.float32, device=device)
-    std = torch.tensor(np.load(config["dataset_style"]["std_path"]), dtype=torch.float32, device=device)
-    style_mean = torch.tensor(np.load(config["style_mean_path"]), dtype=torch.float32, device=device)
-    style_std = torch.tensor(np.load(config["style_std_path"]), dtype=torch.float32, device=device)
-
-    def window_of(index):
-        _, window, length, _ = get_eval_window(ds, index)
-        return window[:length]
+    generator_stats = FeatureNormalization(config["dataset_style"]["mean_path"],
+                                           config["dataset_style"]["std_path"], device)
+    style_stats = configured_normalization(config, "style", device)
 
     ends = {}
     for key, motion_id in (("A", args.style_a), ("B", args.style_b)):
-        index = find_index_by_motion_id(ds, motion_id)
-        style_idx = ds.items[index]["style_idx"]
-        members = [i for i, item in enumerate(ds.items) if item["style_idx"] == style_idx]
-        ends[key] = {"motion_id": motion_id, "name": ds.idx_to_style[style_idx], "index": index,
-                     "window": window_of(index), "members": members}
+        clip = ds.items[ds.index_of(motion_id)]
+        members = [c for c in ds.items if c.style_idx == clip.style_idx]
+        ends[key] = {"motion_id": motion_id, "name": clip.style_name, "window": ds.centered_window(clip)[0],
+                     "members": [ds.centered_window(c)[0] for c in members]}
     name_a, name_b = ends["A"]["name"], ends["B"]["name"]
-    print(f"[interp] A = {name_a} ({len(ends['A']['members'])} clips), B = {name_b} ({len(ends['B']['members'])} clips)")
+    print(f"[interp] A = {name_a} ({len(ends['A']['members'])} clips), "
+          f"B = {name_b} ({len(ends['B']['members'])} clips)")
 
-    nclasses = int(config.get("style_classifier_nclasses", 47))
-    labels = classifier_labels(config["style_name_dict_path"], nclasses)
-    cls_a, cls_b = labels[args.style_a], labels[args.style_b]
-    classifier = StyleClassification(nclasses=nclasses).to(device)
-    classifier.load_state_dict(torch.load(config["style_classifier_path"], map_location=device, weights_only=True))
-    classifier.eval().requires_grad_(False)
+    classifier, labels = configured_classifier(config, device)
+    cls_a, cls_b = labels.label[args.style_a], labels.label[args.style_b]
 
     root = Path(args.output_dir or f"artifacts/hti_inference/interp_{name_a}-{name_b}_{slug(args.caption)}")
     root.mkdir(parents=True, exist_ok=True)
@@ -225,10 +220,9 @@ def main(argv=None):
         if not path or not Path(path).is_file():
             print(f"[interp] SKIP {label}: checkpoint not found ({path})")
             continue
-        load_adaptation_state(model, torch.load(path, map_location=device, weights_only=True))
-        model.eval().requires_grad_(False)
+        load_checkpoint(model, path)
 
-        emb = {k: embed_windows(model, [window_of(i) for i in e["members"]], args.seed) for k, e in ends.items()}
+        emb = {k: embed_windows(model, e["members"], args.seed) for k, e in ends.items()}
         ref = {k: embed_windows(model, [e["window"]], args.seed)[0] for k, e in ends.items()}
         cent = {k: F.normalize(v.mean(0), dim=-1) for k, v in emb.items()}
         within = {k: float((emb[k] @ cent[k]).mean()) for k in emb}
@@ -238,10 +232,10 @@ def main(argv=None):
         path_s = make_path(a, b, [float(t) for t in ts], args.mode)
 
         features, lengths = generate_path(model, ends["A"]["window"], path_s, args.caption, args.length,
-                                          args.num_inference_steps, args.seed, args.alpha)
+                                          args.num_inference_steps, args.seed)
         with torch.no_grad():
-            physical = features * std + mean
-            logits = classifier((physical - style_mean) / style_std, lengths=lengths.tolist())
+            physical = generator_stats.to_physical(features)
+            logits = classifier(style_stats.normalize(physical), lengths=lengths.tolist())
             probs = torch.softmax(logits.float(), dim=-1).cpu().numpy()
             gen_s = embed_windows(model, list(features), args.seed)
             cos_a = (gen_s @ F.normalize(a, dim=-1)).cpu().numpy()
@@ -252,10 +246,7 @@ def main(argv=None):
         run_dir = root / label
         run_dir.mkdir(exist_ok=True)
         np.save(run_dir / "joints.npy", joints)
-        with (run_dir / "steps.csv").open("w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
+        write_csv(run_dir / "steps.csv", rows)
         all_rows += [{"checkpoint": label, **r} for r in rows]
         summaries.append({"checkpoint": label, "path": path, "centroid_cos": between,
                           "cohesion_A": within["A"], "cohesion_B": within["B"], "separation": separation, **summary})
@@ -266,11 +257,8 @@ def main(argv=None):
 
     if not summaries:
         raise SystemExit("No checkpoint found.")
-    for name, rows in (("steps_all.csv", all_rows), ("summary.csv", summaries)):
-        with (root / name).open("w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
+    write_csv(root / "steps_all.csv", all_rows)
+    write_csv(root / "summary.csv", summaries)
     (root / "settings.json").write_text(json.dumps({**vars(args), "style_a_name": name_a, "style_b_name": name_b,
                                                     "classifier_labels": {name_a: cls_a, name_b: cls_b}},
                                                    indent=2, ensure_ascii=False) + "\n")
@@ -282,9 +270,9 @@ def main(argv=None):
         bvh_dir.mkdir(exist_ok=True)
         for old in bvh_dir.glob("*.bvh"):
             old.unlink()
-        for key, e in ends.items():
+        for e in ends.values():
             with torch.no_grad():
-                ref_joints = recover_from_ric(e["window"].to(device) * std + mean, 22).cpu().numpy()
+                ref_joints = recover_from_ric(generator_stats.to_physical(e["window"].to(device)), 22).cpu().numpy()
             writer.write(ref_joints, bvh_dir / f"ref_{e['name']}.bvh")
         for label, joints in joints_by_label.items():
             for k, t in enumerate(ts):
@@ -294,9 +282,6 @@ def main(argv=None):
 
 
 def plot(root, rows, summaries, name_a, name_b):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
     fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
     for summary in summaries:
         label = summary["checkpoint"]

@@ -1,1 +1,1 @@
-"""Future home for Style-SALAD training code."""
+"""Training: losses, calibration, validation, per-epoch SRA/FID and t-SNE."""

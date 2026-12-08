@@ -1,1 +1,1 @@
-"""Future home for Style-SALAD evaluation code."""
+"""Test-set and training-set evaluation (SRA, FID, R-precision, ...)."""

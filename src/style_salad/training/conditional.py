@@ -1,24 +1,31 @@
-"""Warm-start an opt-in loss-conditional experiment."""
+"""Setup of the opt-in loss-conditional (alpha) experiment: config checks and warm start.
 
-import torch
+A loss-conditional run starts from a trained baseline checkpoint: the baseline adapters are
+loaded, the trade-off conditioner starts at zero, and a frozen copy of the baseline style
+encoder becomes the style teacher.
+"""
 import json
 from pathlib import Path
 
-from style_salad.models.tradeoff import load_adaptation_state
+import torch
+
+from style_salad.models.checkpoints import CONDITIONER_PREFIX, load_adaptation_state
+
+REQUIRED_LOSSES = ("style", "conditional_style", "conditional_content")
 
 
 def initialize_conditional_training(model, config):
-    if model.tradeoff_conditioner is None:
-        if any(name.startswith("conditional_") for name in config["loss"]):
+    """Validate the config and warm-start ``model`` (no-op for baseline runs)."""
+    losses = config["loss"]
+    if not model.conditional:
+        if any(name.startswith("conditional_") for name in losses):
             raise ValueError("Conditional losses need model.loss_conditional.enabled: true.")
         return
-    required = {"style", "conditional_style", "conditional_content"}
-    if not required.issubset(config["loss"]):
-        raise ValueError(f"Conditional training requires losses {sorted(required)}.")
-    if any(float(config["loss"][name]["weight"]) <= 0 for name in required):
+    if not set(REQUIRED_LOSSES) <= set(losses):
+        raise ValueError(f"Conditional training requires losses {sorted(REQUIRED_LOSSES)}.")
+    if any(float(losses[name]["weight"]) <= 0 for name in REQUIRED_LOSSES):
         raise ValueError("Velocity and both conditional losses need positive weights.")
-    if any(not config["loss"][name].get("normalize", True)
-           for name in ("conditional_style", "conditional_content")):
+    if not all(losses[name].get("normalize", True) for name in ("conditional_style", "conditional_content")):
         raise ValueError("Use RMS normalization for both conditional objectives.")
     if int(config.get("steps", 0)) < 1:
         raise ValueError("Conditional training needs at least one RMS calibration batch.")
@@ -27,20 +34,20 @@ def initialize_conditional_training(model, config):
     checkpoint = config.get("init_checkpoint")
     if not checkpoint:
         raise ValueError("Set init_checkpoint to an already trained Style-SALAD checkpoint.")
+
     state = torch.load(checkpoint, map_location=model.device, weights_only=True)
-    # Continuing this experiment would also require the original teacher and RMS
-    # scales. Refuse to silently reset either using a new conditional checkpoint.
-    if any(name.startswith("tradeoff_conditioner.") for name in state):
+    # Resuming would also need the original teacher and RMS scales: refuse instead of resetting them.
+    if any(name.startswith(CONDITIONER_PREFIX) for name in state):
         raise ValueError("init_checkpoint must be the baseline checkpoint; exact resume is not implemented.")
     load_adaptation_state(model, state, allow_new_conditioner=True)
     model.initialize_style_teacher()
-    model.train(model.training)
-    print(f"Loss-conditional warm start: {checkpoint}; alpha in "
-          f"[{model.tradeoff_conditioner.low}, {model.tradeoff_conditioner.high}]")
+    conditioner = model.tradeoff_conditioner
+    print(f"Loss-conditional warm start: {checkpoint}; alpha in [{conditioner.low}, {conditioner.high}]")
 
 
 def save_conditional_metadata(model, config, scales):
-    if model.tradeoff_conditioner is None:
+    """Write ``<result_dir>/loss_conditional.json`` (conditional runs only)."""
+    if not model.conditional:
         return
     path = Path(config["result_dir"]) / "loss_conditional.json"
     path.parent.mkdir(parents=True, exist_ok=True)

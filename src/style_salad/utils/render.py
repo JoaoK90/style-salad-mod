@@ -1,0 +1,191 @@
+"""MP4 rendering and BVH export of HumanML3D joint positions [T, 22, 3] (meters, y up)."""
+import json
+import shutil
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")  # off-screen rendering (also on machines without a display)
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+from matplotlib.animation import FFMpegWriter  # noqa: E402
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection  # noqa: E402
+
+# Kinematic chains of the HumanML3D skeleton: right leg, left leg, spine, right arm, left arm.
+CHAINS = [[0, 2, 5, 8, 11], [0, 1, 4, 7, 10], [0, 3, 6, 9, 12, 15], [9, 14, 17, 19, 21], [9, 13, 16, 18, 20]]
+CHAIN_COLORS = ["#43d5ca", "#3899ed", "#f3c46c", "#e586ad", "#b7a0f5"]
+FLOOR_COLORS = ["#e4d8bd", "#627988"]
+BACKGROUND = "#111c2d"
+
+# BVH export: MoMask's inverse kinematics (vendored in _bvh) on the SMPL hierarchy.
+MOMASK_COMMIT = "94a6636c9c463b7a9414c3401a6f1b67e6c51824"
+BVH_JOINT_ORDER = [0, 1, 4, 7, 10, 2, 5, 8, 11, 3, 6, 9, 12, 15, 13, 16, 18, 20, 14, 17, 19, 21]
+
+
+def save_motion(joints, mp4_path, fps=20):
+    """Write ``<name>.mp4`` and ``<name>.bvh``, and record the BVH fit in ``bvh_metadata.json``."""
+    render_mp4(joints, mp4_path, fps=fps)
+    bvh_path = Path(mp4_path).with_suffix(".bvh")
+    info = export_bvh(joints, bvh_path, fps=fps)
+    _record_bvh_metadata(bvh_path, info)
+    print(f"[BVH] Saved: {bvh_path} | mean joint error: {info['mean_joint_error']:.6f} m")
+
+
+def _check_joints(joints, what):
+    joints = np.asarray(joints, dtype=np.float64)
+    if joints.ndim != 3 or joints.shape[1:] != (22, 3) or len(joints) < 2:
+        raise ValueError(f"{what} expects positions with shape (T, 22, 3), T >= 2.")
+    if not np.isfinite(joints).all():
+        raise ValueError(f"Invalid joint positions for {what}.")
+    return joints
+
+
+# ---------------------------------------------------------------------------- MP4
+def world_to_camera(points, root):
+    """Shift x and z so that ``root`` is at the origin (the camera follows the person)."""
+    result = np.array(points, dtype=np.float64, copy=True)
+    result[..., 0] -= root[0]
+    result[..., 2] -= root[2]
+    return result
+
+
+def checkerboard(root, radius, tile_size=0.5):
+    """Floor tiles around ``root``; tiles keep their world position and color as the camera moves."""
+    x0, z0 = np.floor(np.asarray(root)[[0, 2]] / tile_size).astype(int)
+    extent = int(np.ceil(3 * radius / tile_size)) + 2
+    tiles, colors = [], []
+    for ix in range(x0 - extent, x0 + extent + 1):
+        for iz in range(z0 - extent, z0 + extent + 1):
+            x, z = ix * tile_size, iz * tile_size
+            world = [[x, 0, z], [x + tile_size, 0, z], [x + tile_size, 0, z + tile_size], [x, 0, z + tile_size]]
+            tiles.append(world_to_camera(world, root)[:, [0, 2, 1]])  # matplotlib's z axis is up
+            colors.append(FLOOR_COLORS[(ix + iz) % 2])
+    return tiles, colors
+
+
+def render_mp4(joints, destination, fps=20):
+    """Animate the skeleton over a world-fixed checkerboard floor (needs ffmpeg on the PATH)."""
+    positions = _check_joints(joints, "Rendering").copy()
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("FFmpeg was not found. Install it before rendering MP4 files.")
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    positions[:, :, 1] -= positions[:, :, 1].min()  # feet on the floor
+    local = positions.copy()  # body relative to the root's horizontal position
+    local[:, :, 0] -= positions[:, :1, 0]
+    local[:, :, 2] -= positions[:, :1, 2]
+    height = max(float(positions[:, :, 1].max()), 1.0)
+    radius = max(float(np.abs(local[:, :, [0, 2]]).max()) * 1.3, height * 0.85)
+
+    fig = plt.figure(figsize=(6, 6), dpi=96, facecolor=BACKGROUND)
+    ax = fig.add_subplot(111, projection="3d", facecolor=BACKGROUND, computed_zorder=False)
+    ax.set_xlim(-radius, radius)
+    ax.set_ylim(-radius, radius)
+    ax.set_zlim(-0.02, height * 1.15)
+    ax.set_box_aspect((2 * radius, 2 * radius, height * 1.15))
+    ax.view_init(elev=20, azim=-65)
+    ax.set_axis_off()
+    fig.subplots_adjust(0, 0.05, 1, 1)
+    floor = Poly3DCollection([], edgecolors="#344353", linewidths=0.3, zorder=0)
+    ax.add_collection3d(floor)
+    trail, = ax.plot([], [], [], color="#eeae56", lw=1.5, alpha=0.8, zorder=2)
+    start, = ax.plot([], [], [], marker="o", markersize=6, color="#f07d55", zorder=2)
+    lines = [ax.plot([], [], [], color=CHAIN_COLORS[i % len(CHAIN_COLORS)], lw=3.2, solid_capstyle="round",
+                     zorder=3)[0] for i in range(len(CHAINS))]
+    fig.text(0.5, 0.035, "World-fixed floor · 0.5 m tiles · camera follows the person", ha="center",
+             color="#bdc9d8", fontsize=8, bbox={"facecolor": BACKGROUND, "edgecolor": "none", "pad": 4})
+    distance = fig.text(0.5, 0.085, "", ha="center", color="#e4d8bd", fontsize=9,
+                        bbox={"facecolor": BACKGROUND, "edgecolor": "none", "pad": 4})
+
+    roots = positions[:, 0].copy()
+    roots[:, 1] = 0.006  # the trail is drawn just above the floor
+    writer = FFMpegWriter(fps=fps, codec="libx264", bitrate=1800,
+                          extra_args=["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-threads", "2"])
+    try:
+        with writer.saving(fig, str(destination), dpi=96):
+            for index, frame in enumerate(positions):
+                root = frame[0]
+                tiles, colors = checkerboard(root, radius)
+                floor.set_verts(tiles)
+                floor.set_facecolor(colors)
+                for line, chain in zip(lines, CHAINS):
+                    points = local[index, chain]
+                    line.set_data(points[:, 0], points[:, 2])
+                    line.set_3d_properties(points[:, 1])
+                path = world_to_camera(roots[:index + 1], root)
+                path[(np.abs(path[:, 0]) > radius) | (np.abs(path[:, 2]) > radius)] = np.nan
+                trail.set_data(path[:, 0], path[:, 2])
+                trail.set_3d_properties(path[:, 1])
+                origin = world_to_camera(roots[0], root)
+                visible = abs(origin[0]) <= radius and abs(origin[2]) <= radius
+                start.set_data([origin[0]] if visible else [], [origin[2]] if visible else [])
+                start.set_3d_properties([origin[1]] if visible else [])
+                traveled = np.linalg.norm(frame[0, [0, 2]] - positions[0, 0, [0, 2]])
+                distance.set_text(f"{index / fps:.2f} s   ·   displacement from start: {traveled:.2f} m")
+                writer.grab_frame(facecolor=fig.get_facecolor())
+    finally:
+        plt.close(fig)
+    if not destination.is_file() or destination.stat().st_size == 0:
+        raise RuntimeError("FFmpeg did not produce the video.")
+    return destination
+
+
+# ---------------------------------------------------------------------------- BVH
+def export_bvh(joints, destination, fps=20, iterations=10):
+    """Fit joint rotations to the positions (inverse kinematics) and save a BVH file -> fit report."""
+    from style_salad.utils._bvh import Animation, BVH_mod as BVH
+    from style_salad.utils._bvh.InverseKinematics import BasicInverseKinematics
+    from style_salad.utils._bvh.Quaternions import Quaternions
+
+    positions = _check_joints(joints, "BVH export")
+    if not 1 <= int(fps) <= 120:
+        raise ValueError("Invalid BVH frame rate.")
+    positions = positions[:, BVH_JOINT_ORDER].copy()
+    ground = float(positions[:, :, 1].min())
+    positions[:, :, 1] -= ground
+    animation = BVH.load(str(Path(__file__).resolve().parent / "_bvh" / "rest_skeleton.bvh"), need_quater=True)
+    animation.rotations = Quaternions.id(positions.shape[:-1])
+    # Bone lengths: the median over the clip; the SMPL hierarchy is kept.
+    for joint, parent in enumerate(animation.parents):
+        if parent < 0:
+            continue
+        length = float(np.median(np.linalg.norm(positions[:, joint] - positions[:, parent], axis=-1)))
+        initial = float(np.linalg.norm(animation.offsets[joint]))
+        if length < 1e-6 or initial < 1e-6:
+            raise ValueError("Degenerate bone encountered during BVH export.")
+        animation.offsets[joint] *= length / initial
+    animation.positions = np.broadcast_to(animation.offsets, positions.shape).copy()
+    animation.positions[:, 0] = positions[:, 0]
+    animation = BasicInverseKinematics(animation, positions, iterations=int(iterations), silent=True)()
+    fitted = Animation.positions_global(animation)
+    if not np.isfinite(fitted).all() or not np.isfinite(animation.rotations.qs).all():
+        raise RuntimeError("BVH inverse kinematics produced invalid values.")
+
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    BVH.save(str(destination), animation, names=animation.names, frametime=1.0 / fps, order="zyx", quater=True)
+    restored = Animation.positions_global(BVH.load(str(destination), need_quater=True))
+    if restored.shape != positions.shape or not np.isfinite(restored).all():
+        raise RuntimeError("The exported BVH failed its round-trip check.")
+    if not np.allclose(restored, fitted, atol=2e-5):
+        raise RuntimeError("The exported BVH rotations do not reconstruct the fitted skeleton.")
+    errors = np.linalg.norm(restored - positions, axis=-1)
+    return {"path": str(destination), "solver": "MoMask BasicInverseKinematics",
+            "source_commit": MOMASK_COMMIT, "iterations": int(iterations),
+            "foot_locking": False, "bone_lengths": "median of generated joints",
+            "ground_offset_y": ground, "mean_joint_error": float(errors.mean()),
+            "max_joint_error": float(errors.max()), "fps": fps,
+            "units": "same as HumanML3D joints (meters)"}
+
+
+def _record_bvh_metadata(bvh_path, info):
+    """Add ``info`` to the folder's ``bvh_metadata.json`` (replaced atomically)."""
+    metadata_path = Path(bvh_path).parent / "bvh_metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {"files": {}}
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("files"), dict):
+        raise ValueError(f"Invalid BVH metadata document: {metadata_path}")
+    metadata["files"][Path(bvh_path).name] = info
+    temporary = metadata_path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+    temporary.replace(metadata_path)

@@ -1,1 +1,1 @@
-"""Command-line entrypoints for Style-SALAD."""
+"""Command-line entry points (generation)."""
