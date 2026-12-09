@@ -290,7 +290,8 @@ class Text2StylizedMotion(nn.Module):
         dims = torch.cat([torch.arange(4, 67), torch.arange(193, 259)]).to(decoded.device)
         own = motion_statistics(decoded[:, :frames, dims], num_frames[use])
         ref = motion_statistics(target[:, :frames, dims], num_frames[partner][use])
-        return sum(F.mse_loss(a, b) for a, b in zip(own, ref))
+        components = self.style_stats_config.get("components", ["mean", "std", "cov"])
+        return sum(F.mse_loss(a, b) for name, a, b in zip(("mean", "std", "cov"), own, ref) if name in components)
 
     def _tradeoff_terms(self, alpha, text, latent, len_mask, partner, noisy_latent, timesteps,
                         word_emb, token_mask, pred_x0):

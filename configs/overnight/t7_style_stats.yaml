@@ -1,4 +1,4 @@
-# Overnight 2026-12-09: extra loss: pose statistics (mean/std/covariance) of decoded x0 vs partner clip
+# Overnight 2026-12-09: extra loss: pose statistics (mean/std; covariance was unstable in smoke tests) of decoded x0 vs partner clip
 # Base: exp2_baseline (300 epochs, SG 32, epoch eval every 150).
 run_name: t7_style_stats
 result_dir: ./results
@@ -94,6 +94,9 @@ model:
   style_guidance: 32
   style_stats_loss:
     max_timestep: 400
+    components:
+    - mean
+    - std
 loss:
   style:
     weight: 1.0
