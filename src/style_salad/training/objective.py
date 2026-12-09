@@ -11,6 +11,8 @@ Loss terms (keys of the ``loss`` section in the YAML files):
     supcon               supervised contrastive loss on the style embeddings
     conditional_style    alpha-weighted style objective (loss-conditional model)
     conditional_content  (1 - alpha)-weighted content objective (loss-conditional model)
+    style_stats          pose statistics of the decoded prediction vs the partner clip
+                         (needs model.style_stats_loss)
 """
 from collections import defaultdict
 
@@ -18,7 +20,7 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-LOSS_TERMS = ("style", "supcon", "conditional_style", "conditional_content")
+LOSS_TERMS = ("style", "supcon", "conditional_style", "conditional_content", "style_stats")
 
 
 def velocity_loss(model, outputs):
@@ -71,6 +73,10 @@ class Objective:
                 raw[name] = velocity_loss(model, outputs)
             elif name == "supcon":
                 raw[name] = supcon_loss(outputs.style, outputs.style_label, spec["temperature"])
+            elif name == "style_stats":
+                if outputs.style_stats is None:
+                    raise ValueError("loss.style_stats needs model.style_stats_loss.")
+                raw[name] = outputs.style_stats
             else:
                 raw[name] = tradeoff_loss(outputs.tradeoff, name == "conditional_style", calibrating)
         return raw

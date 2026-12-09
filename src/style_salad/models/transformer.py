@@ -6,11 +6,41 @@ values of the trainable HyperLoRA heads depend on the order in which layers are 
 
 Shapes: B batch, T latent frames, J = 7 latent body parts, D latent width, N text tokens.
 """
+from dataclasses import dataclass
+from typing import Optional
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from style_salad.models.hyper_lora import HyperLoRA
+
+
+@dataclass
+class StyleTokens:
+    """Style condition of the style cross-attention (instead of a style vector).
+
+    tokens [B, N, D] (already projected to the denoiser width), mask [B, N] (True = valid).
+    Optional second token set (inference only): the attention output is
+    ``(1 - mix) * attn(tokens) + mix * attn(tokens_b)``.
+    """
+    tokens: torch.Tensor
+    mask: torch.Tensor
+    tokens_b: Optional[torch.Tensor] = None
+    mask_b: Optional[torch.Tensor] = None
+    mix: float = 0.0
+
+    def repeat(self, n):
+        def rep(x):
+            return None if x is None else torch.cat([x] * n, dim=0)
+        return StyleTokens(rep(self.tokens), rep(self.mask), rep(self.tokens_b), rep(self.mask_b), self.mix)
+
+
+def repeat_style(style, n):
+    """Repeat a style condition (vector [B, S] or StyleTokens) n times along the batch."""
+    if isinstance(style, StyleTokens):
+        return style.repeat(n)
+    return torch.cat([style] * n, dim=0)
 
 
 def featurewise_affine(x, scale_shift):
@@ -31,13 +61,13 @@ class DenseFiLM(nn.Module):
             nn.SiLU(),
             nn.Linear(latent_dim, latent_dim * 2),
         )
-        self.lora = HyperLoRA(lora_config)
+        self.lora = HyperLoRA(lora_config) if lora_config is not None else None
 
     def forward(self, cond, style=None, style_mask=None):
         """cond [B, D], style [B, S] or None -> (scale, shift), each [B, 1, 1, D]."""
         x = self.linear[0](cond)
         y = self.linear[1](x)
-        if style is not None:
+        if style is not None and self.lora is not None:
             A, B = self.lora(style)
             low_rank = torch.einsum("bd,brd->br", x, A)
             delta = self.lora.scale * torch.einsum("bdr,br->bd", B, low_rank)
@@ -74,13 +104,43 @@ class MultiheadAttention(nn.Module):
         return self.Wo(out)
 
 
+class StyleCrossAttention(nn.Module):
+    """IP-Adapter-like style branch: motion tokens (Q) attend to style tokens (K, V).
+
+    The output projection starts at zero, so an untrained branch leaves SALAD unchanged.
+    ``scale`` is the inference-time strength (0 = text only, 1 = training, > 1 = exaggerated).
+    """
+
+    def __init__(self, D, n_heads, dropout, scale=1.0):
+        super().__init__()
+        self.attn = MultiheadAttention(D, n_heads, dropout)
+        self.norm = nn.LayerNorm(D)
+        self.dropout = nn.Dropout(dropout)
+        nn.init.zeros_(self.attn.Wo.weight)
+        nn.init.zeros_(self.attn.Wo.bias)
+        self.scale = float(scale)
+
+    def forward(self, x_c, style, style_mask=None):
+        """x_c [B, L, D] (normalized motion tokens), style StyleTokens -> [B, L, D]."""
+        q = self.norm(x_c)
+        out = self.attn(q, style.tokens, style.tokens, key_padding_mask=~style.mask)
+        if style.tokens_b is not None and style.mix != 0.0:
+            out_b = self.attn(q, style.tokens_b, style.tokens_b, key_padding_mask=~style.mask_b)
+            out = (1.0 - style.mix) * out + style.mix * out_b
+        out = self.scale * self.dropout(out)
+        if style_mask is not None:
+            out = out * style_mask[:, None, None].to(out.dtype)
+        return out
+
+
 class STTransformerLayer(nn.Module):
     """Pre-norm layer: temporal attention -> skeletal attention -> cross attention -> FFN.
 
-    Each residual branch is modulated by its own FiLM (timestep + optional style).
+    Each residual branch is modulated by its own FiLM (timestep + optional style). With
+    ``style_attention`` a second cross attention to style tokens is added next to the text one.
     """
 
-    def __init__(self, lora_config, opt):
+    def __init__(self, lora_config, opt, style_attention=None):
         super().__init__()
         D = opt.latent_dim
         self.skel_attn = MultiheadAttention(D, opt.n_heads, opt.dropout)
@@ -106,6 +166,10 @@ class STTransformerLayer(nn.Module):
         self.temp_film = DenseFiLM(lora_config, D)
         self.cross_film = DenseFiLM(lora_config, D)
         self.ffn_film = DenseFiLM(lora_config, D)
+        self.style_attn = None
+        if style_attention:
+            self.style_attn = StyleCrossAttention(D, opt.n_heads, opt.dropout,
+                                                  float(style_attention.get("scale", 1.0)))
 
     def forward(self, x, memory, cond, x_mask, memory_mask, style=None, style_mask=None):
         """x [B, T, J, D], memory [B, N, D], cond [B, D],
@@ -130,6 +194,8 @@ class STTransformerLayer(nn.Module):
         x_c = self.cross_src_norm(x.reshape(B, T * J, D))
         mem = self.cross_tgt_norm(memory)
         out = self.cross_dropout(self.cross_attn(x_c, mem, mem, key_padding_mask=memory_mask))
+        if self.style_attn is not None and isinstance(style, StyleTokens):
+            out = out + self.style_attn(x_c, style, style_mask)
         x = x + featurewise_affine(out.reshape(B, T, J, D), cross_cond)
 
         out = self.ffn_linear2(self.act(self.ffn_linear1(self.ffn_norm(x))))
@@ -139,17 +205,17 @@ class STTransformerLayer(nn.Module):
 class SkipTransformer(nn.Module):
     """U-Net-like stack: input blocks, a middle block, and output blocks fed by skip connections."""
 
-    def __init__(self, lora_config, opt):
+    def __init__(self, lora_config, opt, style_attention=None):
         super().__init__()
         if opt.n_layers % 2 != 1:
             raise ValueError(f"n_layers must be odd for SkipTransformer, got {opt.n_layers}")
         self.input_blocks = nn.ModuleList()
-        self.middle_block = STTransformerLayer(lora_config, opt)
+        self.middle_block = STTransformerLayer(lora_config, opt, style_attention)
         self.output_blocks = nn.ModuleList()
         self.skip_blocks = nn.ModuleList()
         for _ in range((opt.n_layers - 1) // 2):
-            self.input_blocks.append(STTransformerLayer(lora_config, opt))
-            self.output_blocks.append(STTransformerLayer(lora_config, opt))
+            self.input_blocks.append(STTransformerLayer(lora_config, opt, style_attention))
+            self.output_blocks.append(STTransformerLayer(lora_config, opt, style_attention))
             self.skip_blocks.append(nn.Linear(opt.latent_dim * 2, opt.latent_dim))
 
     def forward(self, x, timestep_emb, word_emb, sa_mask, ca_mask, style=None, style_mask=None):

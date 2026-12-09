@@ -6,7 +6,7 @@ import torch.nn as nn
 
 from salad.models.denoiser.clip import FrozenCLIPTextEncoder
 from salad.models.denoiser.embedding import PositionalEmbedding, TimestepEmbedding
-from style_salad.models.transformer import SkipTransformer
+from style_salad.models.transformer import SkipTransformer, StyleTokens
 
 
 class InputProcess(nn.Module):
@@ -44,7 +44,7 @@ class HyperLoRADenoiser(nn.Module):
     With ``style=None`` the network is exactly the original SALAD denoiser.
     """
 
-    def __init__(self, lora_config, opt, vae_dim):
+    def __init__(self, lora_config, opt, vae_dim, style_attention=None):
         super().__init__()
         latent_dim = opt.latent_dim
         clip_dim = 512 if opt.clip_version == "ViT-B/32" else 768  # ViT-L/14
@@ -54,7 +54,12 @@ class HyperLoRADenoiser(nn.Module):
         self.clip_model = FrozenCLIPTextEncoder(opt)
         self.word_emb = nn.Linear(clip_dim, latent_dim)
         self.pos_emb = PositionalEmbedding(latent_dim, opt.dropout)
-        self.transformer = SkipTransformer(lora_config, opt)
+        self.transformer = SkipTransformer(lora_config, opt, style_attention)
+        self.style_token_proj = None
+        if style_attention:
+            style_dim = int(style_attention.get("style_dim", 256))
+            self.style_token_proj = nn.Sequential(nn.Linear(style_dim, latent_dim), nn.LayerNorm(latent_dim))
+            self.style_part_emb = nn.Parameter(torch.zeros(7, latent_dim))
         self._load_salad_weights(opt)
 
     def _load_salad_weights(self, opt):
@@ -69,6 +74,18 @@ class HyperLoRADenoiser(nn.Module):
         without_clip = [p for name, p in self.named_parameters() if not name.startswith("clip_model.")]
         trainable = sum(p.numel() for p in without_clip if p.requires_grad)
         print(f"Trainable denoiser parameters: {trainable}/{sum(p.numel() for p in without_clip)}")
+
+    def style_tokens(self, tokens, mask):
+        """StyleMLP tokens [B, T, 7, S] and frame mask [B, T] -> StyleTokens [B, T*7, D]."""
+        B, T, J, _ = tokens.shape
+        projected = self.style_token_proj(tokens) + self.style_part_emb[None, None]
+        return StyleTokens(projected.reshape(B, T * J, -1), mask.repeat_interleave(J, dim=1))
+
+    def set_style_scale(self, scale):
+        """Inference-time strength of the style cross-attention (lambda)."""
+        for module in self.modules():
+            if module.__class__.__name__ == "StyleCrossAttention":
+                module.scale = float(scale)
 
     def encode_text(self, texts):
         """Captions -> (word_emb [B, N, D], token_mask [B, N]; True = real token)."""

@@ -34,6 +34,7 @@ from salad.utils.get_opt import get_opt
 from style_salad.models.denoiser import HyperLoRADenoiser
 from style_salad.models.style_encoder import StyleMLP
 from style_salad.models.tradeoff import TradeoffConditioner, masked_latent_mse
+from style_salad.models.transformer import StyleTokens, repeat_style
 
 DEFAULT_DENOISER_OPT = "checkpoints/t2m/t2m_denoiser_vpred_vaegelu/opt.txt"
 DEFAULT_VAE_OPT = "checkpoints/t2m/t2m_vae_gelu/opt.txt"
@@ -64,6 +65,7 @@ class TrainingOutputs:
     style: torch.Tensor         # [B, S] unit style of each sample's own clip
     style_label: torch.Tensor   # [B]
     tradeoff: Optional[TradeoffTerms] = None
+    style_stats: Optional[torch.Tensor] = None  # scalar style-statistics loss (model.style_stats_loss)
 
 
 @dataclass
@@ -74,7 +76,8 @@ class SamplingContext:
     len_mask: torch.Tensor           # [B, T] valid latent frames of the output
     motion_len_mask: torch.Tensor    # [B, F] valid frames of the output
     style: torch.Tensor              # [B, S] unit reference style: the target of style guidance
-    conditioned_style: torch.Tensor  # [B, S] style fed to the HyperLoRAs (after the alpha conditioner)
+    conditioned_style: object        # [B, S] style fed to the HyperLoRAs (after the alpha conditioner),
+                                     # or StyleTokens for the style cross-attention
     alpha: Optional[torch.Tensor]    # [B] or None
     word_emb: torch.Tensor           # [3B, N, D] text features of the (uncond, text, text+style) branches
     token_mask: torch.Tensor         # [3B, N]
@@ -102,6 +105,9 @@ class Text2StylizedMotion(nn.Module):
         self.tradeoff_conditioner = tradeoff_conditioner
         self.style_teacher = None  # frozen copy of the style encoder, see initialize_style_teacher()
         self.scheduler = scheduler
+        self.style_vae = None  # trainable copy of the VAE encoder for the style path, see from_config
+        self.style_drop = float(config.get("style_drop", 0.0))  # used by style-attention models only
+        self.style_stats_config = config.get("style_stats_loss") or None
 
     @classmethod
     def from_config(cls, config, device=None):
@@ -111,7 +117,8 @@ class Text2StylizedMotion(nn.Module):
         vae_opt = get_opt(config.get("vae_opt_path", DEFAULT_VAE_OPT), device)
         vae = load_vae(vae_opt)
         style_encoder = StyleMLP(config["style_encoder"])
-        denoiser = HyperLoRADenoiser(film_lora_config(config["denoiser"]), opt, vae_opt.latent_dim)
+        denoiser = HyperLoRADenoiser(film_lora_config(config["denoiser"]), opt, vae_opt.latent_dim,
+                                     style_attention_config(config))
         conditional = config.get("loss_conditional", {})
         conditioner = None
         if conditional.get("enabled", False):
@@ -124,11 +131,18 @@ class Text2StylizedMotion(nn.Module):
             prediction_type=opt.prediction_type,
             clip_sample=False,
         )
-        return cls(config, vae, style_encoder, denoiser, scheduler, conditioner).to(device)
+        model = cls(config, vae, style_encoder, denoiser, scheduler, conditioner)
+        if config["style_encoder"].get("train_vae_encoder", False):
+            model.style_vae = make_style_vae(vae)
+        return model.to(device)
 
     @property
     def device(self):
         return next(self.style_encoder.parameters()).device
+
+    @property
+    def uses_style_tokens(self):
+        return getattr(self.denoiser, "style_token_proj", None) is not None
 
     @property
     def conditional(self):
@@ -174,9 +188,33 @@ class Text2StylizedMotion(nn.Module):
         """Latent [B, T, 7, 32] -> unit style vector [B, S]."""
         return F.normalize(self.style_encoder(latent, len_mask), dim=1)
 
+    def style_input(self, motion, latent, len_mask):
+        """What the style encoder reads: the frozen VAE latent, or the latent mean of the
+        trainable style VAE encoder (``style_encoder.train_vae_encoder``)."""
+        if self.style_vae is None:
+            return latent
+        return self.style_vae.encode_mean(motion) * len_mask[..., None, None].to(latent.dtype)
+
+    def style_of_latent(self, latent, len_mask):
+        """Raw style [B, S] of a diffusion latent (decoded and re-encoded for the style VAE)."""
+        if self.style_vae is not None:
+            latent = self.style_vae.encode_mean(self.vae.decode(latent)) * len_mask[..., None, None].to(latent.dtype)
+        return self.style_encoder(latent, len_mask)
+
     def encode_style(self, motion, num_frames):
         """Motion [B, F, 263] -> unit style vector [B, S]."""
-        return self.style_embedding(*self.encode_motion(motion, num_frames))
+        latent, len_mask = self.encode_motion(motion, num_frames)
+        return self.style_embedding(self.style_input(motion, latent, len_mask), len_mask)
+
+    def reference_condition(self, motion, num_frames):
+        """Reference clips -> (unit style [B, S], denoiser condition: style vector or StyleTokens,
+        latent shape (7, 32))."""
+        latent, len_mask = self.encode_motion(motion, num_frames)
+        tokens = self.style_encoder.tokens(self.style_input(motion, latent, len_mask), len_mask)
+        style = F.normalize(self.style_encoder.pool(tokens, len_mask), dim=1)
+        if self.uses_style_tokens:
+            return style, self.denoiser.style_tokens(tokens, len_mask), latent.shape[2:]
+        return style, style, latent.shape[2:]
 
     def _recover_x0(self, x_t, v_pred, timesteps):
         """Clean latent from a v-prediction: x0 = sqrt(a_bar) * x_t - sqrt(1 - a_bar) * v."""
@@ -196,7 +234,8 @@ class Text2StylizedMotion(nn.Module):
         if self.training or not self.conditional:
             text = ["" if np.random.rand() < self.text_drop else t for t in text]
         latent, len_mask = self.encode_motion(motion, num_frames)
-        style = self.style_embedding(latent, len_mask)
+        tokens = self.style_encoder.tokens(self.style_input(motion, latent, len_mask), len_mask)
+        style = F.normalize(self.style_encoder.pool(tokens, len_mask), dim=1)
 
         # Each sample is generated with the style of its partner: 0<->1, 2<->3, ...
         if self.conditional and (style.size(0) % 2 or style.size(0) < 2):
@@ -216,14 +255,42 @@ class Text2StylizedMotion(nn.Module):
         noise = torch.randn_like(latent) * valid
         noisy_latent = self.scheduler.add_noise(latent, noise, timesteps)
         word_emb, token_mask = self.denoiser.encode_text(text)
-        pred = self.denoiser(noisy_latent, timesteps, word_emb, token_mask, len_mask, style=partner_style) * valid
+        condition, style_mask = partner_style, None
+        if self.uses_style_tokens:
+            condition = self.denoiser.style_tokens(tokens[partner], len_mask[partner])
+            if self.training and self.style_drop > 0:
+                style_mask = torch.rand(latent.shape[0], device=latent.device) >= self.style_drop
+        pred = self.denoiser(noisy_latent, timesteps, word_emb, token_mask, len_mask, style=condition,
+                             style_mask=style_mask) * valid
 
         outputs = TrainingOutputs(pred, latent, noise, timesteps, style, style_label)
+        if self.style_stats_config:
+            outputs.style_stats = self._style_stats_loss(noisy_latent, pred, timesteps, valid, motion,
+                                                         num_frames, partner)
         if self.conditional:
             pred_x0 = self._recover_x0(noisy_latent, pred, timesteps) * valid
             outputs.tradeoff = self._tradeoff_terms(
                 alpha, text, latent, len_mask, partner, noisy_latent, timesteps, word_emb, token_mask, pred_x0)
         return outputs
+
+    def _style_stats_loss(self, noisy_latent, pred, timesteps, valid, motion, num_frames, partner):
+        """Content-independent pose statistics of the decoded prediction vs the partner clip.
+
+        On low-noise samples (timestep < ``max_timestep``): decode x0_hat, then compare the
+        per-dimension mean, standard deviation and covariance over valid frames of the local
+        joint positions and velocities with those of the real partner clip (same style).
+        """
+        use = timesteps < int(self.style_stats_config.get("max_timestep", 400))
+        if not bool(use.any()):
+            return pred.sum() * 0.0
+        x0 = self._recover_x0(noisy_latent[use], pred[use], timesteps[use]) * valid[use]
+        decoded = self.vae.decode(x0).float()
+        target = motion[partner][use].float()
+        frames = min(decoded.shape[1], target.shape[1])
+        dims = torch.cat([torch.arange(4, 67), torch.arange(193, 259)]).to(decoded.device)
+        own = motion_statistics(decoded[:, :frames, dims], num_frames[use])
+        ref = motion_statistics(target[:, :frames, dims], num_frames[partner][use])
+        return sum(F.mse_loss(a, b) for a, b in zip(own, ref))
 
     def _tradeoff_terms(self, alpha, text, latent, len_mask, partner, noisy_latent, timesteps,
                         word_emb, token_mask, pred_x0):
@@ -261,9 +328,10 @@ class Text2StylizedMotion(nn.Module):
         batch_size = motion.shape[0]
         scheduler = deepcopy(self.scheduler)
         scheduler.set_timesteps(int(num_inference_steps))
-        reference, reference_mask = self.encode_motion(motion, style_lengths.to(device))
-        style = self.style_embedding(reference, reference_mask)
+        style, condition, latent_shape = self.reference_condition(motion, style_lengths.to(device))
         conditioned_style, alpha = self.condition_style(style, alpha)
+        if self.uses_style_tokens:
+            conditioned_style = condition
         uncond_emb, uncond_mask = self.denoiser.encode_text([""] * batch_size)
         text_emb, text_mask = self.denoiser.encode_text(text)
         return SamplingContext(
@@ -276,7 +344,7 @@ class Text2StylizedMotion(nn.Module):
             alpha=alpha,
             word_emb=torch.cat([uncond_emb, text_emb, text_emb], dim=0),
             token_mask=torch.cat([uncond_mask, text_mask, text_mask], dim=0),
-            z_shape=(batch_size, int(lengths.max()) // 4, *reference.shape[2:]),
+            z_shape=(batch_size, int(lengths.max()) // 4, *latent_shape),
         )
 
     def condition_style(self, style, alpha=None):
@@ -302,7 +370,7 @@ class Text2StylizedMotion(nn.Module):
             ctx.word_emb,
             ctx.token_mask,
             torch.cat([ctx.len_mask] * 3, dim=0),
-            style=torch.cat([ctx.conditioned_style] * 3, dim=0),
+            style=repeat_style(ctx.conditioned_style, 3),
             style_mask=style_mask,
         )
         v_uncond, v_text, v_style = v_all.chunk(3, dim=0)
@@ -324,7 +392,7 @@ class Text2StylizedMotion(nn.Module):
 
     def style_guidance_loss(self, x0, len_mask, target_style):
         """Per-sample cosine distance [B] between the (unit) style of ``x0`` and the unit target."""
-        style = F.normalize(self.style_encoder(x0, len_mask), dim=1)
+        style = F.normalize(self.style_of_latent(x0, len_mask), dim=1)
         return 1.0 - (style * target_style).sum(dim=1)
 
     def style_guidance_gradient(self, z, v, timestep, ctx):
@@ -383,11 +451,50 @@ class GuidanceSchedule:
 
 
 def film_lora_config(denoiser_config):
-    """The HyperLoRA settings of ``model.denoiser`` (the only adapted layers are the FiLMs)."""
+    """The HyperLoRA settings of ``model.denoiser`` (None: no HyperLoRA, ``film.lora: null``)."""
     layer = denoiser_config["transformer"]["layer"]
     if any(layer.get("attention", {}).values()):
         raise ValueError("LoRA inside attention layers is not supported; only the FiLM HyperLoRA is.")
-    return layer["film"]["lora"]
+    return layer["film"].get("lora")
+
+
+def style_attention_config(config):
+    """``model.denoiser.style_attention`` ({enabled, scale}) or None."""
+    options = config["denoiser"].get("style_attention") or {}
+    if not options.get("enabled", False):
+        return None
+    return {**options, "style_dim": int(config["style_encoder"]["style_dim"])}
+
+
+def motion_statistics(features, lengths):
+    """features [B, F, C], lengths [B] -> (mean [B, C], std [B, C], covariance [B, C, C]) over valid frames."""
+    mask = (torch.arange(features.shape[1], device=features.device)[None] < lengths[:, None]).float()[..., None]
+    count = mask.sum(dim=1).clamp_min(1.0)
+    mean = (features * mask).sum(dim=1) / count
+    centered = (features - mean[:, None]) * mask
+    std = ((centered ** 2).sum(dim=1) / count + 1e-6).sqrt()
+    covariance = torch.einsum("bfc,bfd->bcd", centered, centered) / count[..., None]
+    return mean, std, covariance
+
+
+class StyleVAEEncoder(nn.Module):
+    """Trainable copy of the SALAD VAE encoder used only to read the style of a motion."""
+
+    def __init__(self, vae):
+        super().__init__()
+        self.motion_enc = deepcopy(vae.motion_enc)
+        self.conv_enc = deepcopy(vae.conv_enc)
+        self.dist = deepcopy(vae.dist)
+        self.requires_grad_(True)
+
+    def encode_mean(self, motion):
+        """Motion [B, F, 263] -> latent mean [B, F/4, 7, 32]."""
+        x = self.conv_enc(self.motion_enc(motion.float()))
+        return self.dist(x).chunk(2, dim=-1)[0]
+
+
+def make_style_vae(vae):
+    return StyleVAEEncoder(vae)
 
 
 def load_vae(vae_opt):

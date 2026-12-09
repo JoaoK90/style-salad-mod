@@ -130,7 +130,7 @@ def main():
             if tsne_every > 0 and epoch % tsne_every == 0:
                 plot_tsne(model, train_set, int(config["sampler"]["batch_size"]), epoch, config["result_dir"],
                           dataset.style_names, int(config.get("tsne_max_samples", 1000)), writer)
-            if epoch_evaluator is not None:
+            if epoch_evaluator is not None and (epoch % epoch_evaluator.every == 0 or epoch == config["epochs"]):
                 epoch_evaluator.run_epoch(model, epoch, writer)
     finally:
         try:

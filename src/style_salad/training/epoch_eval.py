@@ -72,6 +72,7 @@ class EpochEvaluator:
         if self.batch_size < 1:
             raise ValueError("epoch_eval.batch_size must be positive.")
         self.num_steps = int(options.get("num_inference_steps", 50))
+        self.every = int(options.get("every", 1))  # evaluate every N epochs (and at the last one)
         if not 1 <= self.num_steps <= 1000:
             raise ValueError("epoch_eval.num_inference_steps must be in [1, 1000].")
         self.directory = Path(config["result_dir"]) / "epoch_eval"
