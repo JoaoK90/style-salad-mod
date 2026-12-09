@@ -1,0 +1,8 @@
+test,trainable_total,style_encoder,hyperlora,style_vae_encoder,style_attention,x_baseline
+T0 baseline exp2,16011264,205824,15805440,0,0,1.0
+t2_supcon_t025,16011264,205824,15805440,0,0,1.0
+t3_stylemlp_temporal,16404992,599552,15805440,0,0,1.02
+t4_params5x,77391104,1067264,76323840,0,0,4.83
+t5_style_vae,16102988,205824,15805440,91724,0,1.01
+t6_style_attention,1592320,205824,0,0,1386496,0.1
+t7_style_stats,16011264,205824,15805440,0,0,1.0
