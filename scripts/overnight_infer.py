@@ -113,18 +113,22 @@ def slerp(a, b, t):
 def examples(runner):
     args, model = runner.args, runner.model
     out = Path(args.output_dir)
-    refs = [runner.reference(m) for m in (args.style_a, args.style_b)]
+    refs = [runner.reference(m) for m in (args.refs or (args.style_a, args.style_b))]
     styles = [name for name, _ in refs]
     rows = []
-    for tag, guidance in [("default", runner.base_guidance)] + [(f"sg{g:g}", g) for g in (16, 32, 64)]:
+    for tag, guidance in [("default", runner.base_guidance)] + [(f"sg{g:g}", g) for g in args.sgs]:
         model.style_guidance = float(guidance)
         for style, window in refs:
             ctx = runner.context(window, args.num_samples, args.num_inference_steps)
             generated = model.sample(runner.noise(ctx, args.seed), ctx)
             names = [f"{style}_sample{i:02d}" for i in range(args.num_samples)]
             rows += [{"set": tag, "sg": guidance, **r} for r in runner.save(generated, out / tag, names, styles)]
-    # Interpolation A -> B, same noise for every t.
     model.style_guidance = float(runner.base_guidance)
+    if args.skip_interp or len(refs) != 2:
+        write_rows(out / "summary.csv", rows)
+        print(f"[saved] {out}")
+        return
+    # Interpolation A -> B, same noise for every t.
     ts = [round(i / (args.interp_steps - 1), 2) for i in range(args.interp_steps)]
     ctx_a = runner.context(refs[0][1], len(ts), args.num_inference_steps)
     ctx_b = runner.context(refs[1][1], len(ts), args.num_inference_steps)
@@ -221,6 +225,9 @@ def main():
     parser.add_argument("--checkpoint_path")
     parser.add_argument("--style_a", default="031871", help="Drunk")
     parser.add_argument("--style_b", default="030041", help="Aeroplane")
+    parser.add_argument("--refs", nargs="*", help="Reference motion ids (instead of --style_a/--style_b)")
+    parser.add_argument("--sgs", type=float, nargs="*", default=[16, 32, 64], help="Style-guidance sweep")
+    parser.add_argument("--skip_interp", action="store_true")
     parser.add_argument("--num_samples", type=int, default=3)
     parser.add_argument("--interp_steps", type=int, default=5)
     parser.add_argument("--length", type=int, default=120)
