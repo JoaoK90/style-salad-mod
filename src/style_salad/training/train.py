@@ -50,7 +50,8 @@ def train_epoch(model, objective, optimizer, loader, device, autocast, epoch, wr
     for batch_idx, (captions, motions, num_frames, style_idxs) in enumerate(progress):
         optimizer.zero_grad(set_to_none=True)
         with autocast():
-            outputs = model(captions, motions.to(device), num_frames.to(device), style_idxs.to(device))
+            outputs = model(captions, motions.to(device), num_frames.to(device), style_idxs.to(device),
+                            **objective.extra_inputs())
             if outputs.tradeoff is not None:
                 writer.add_scalar("Train/Alpha/mean", outputs.tradeoff.alpha.mean().item(),
                                   (epoch - 1) * len(loader) + batch_idx)
@@ -112,6 +113,9 @@ def main():
     initialize_conditional_training(model, config)
     optimizer = torch.optim.Adam((p for p in model.parameters() if p.requires_grad), lr=config["lr"])
     objective = Objective(config["loss"], config["tau"])
+    if config.get("humanml"):
+        from style_salad.data.humanml import humanml_batches
+        objective.humanml_batches = humanml_batches(config["humanml"], device)
 
     model.eval()
     scales = objective.calibrate(model, train_loader, config["steps"], device, autocast)

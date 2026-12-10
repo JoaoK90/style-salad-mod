@@ -124,7 +124,7 @@ def run_validation_epoch(model, objective, validation, device, epoch, writer, au
         raise ValueError("The validation loader produced no batches.")
 
     means = {name: tuple(v / n_batches for v in values) for name, values in sums.items()}
-    names = tuple(objective.config)
+    names = tuple(name for name in objective.config if name in means)
     means["Total"] = tuple(sum(means[name][i] for name in names) for i in range(3))
     if writer is not None:
         for name, values in means.items():

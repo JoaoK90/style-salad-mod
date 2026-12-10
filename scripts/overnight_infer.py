@@ -9,6 +9,7 @@ examples:  default/<style>/sampleXX.bvh       (Drunk 031871 and Aeroplane 030041
            sg<16|32|64>/<style>/sampleXX.bvh  (style guidance sweep)
            interp/t<0.00..1.00>.bvh           (Drunk -> Aeroplane; slerp of s for HyperLoRA
                                               models, mixed attention outputs for style attention)
+           gamma<g>/<style>/sampleXX.bvh      (--gammas: StyleMotif cross-norm gamma, S5 only)
 switch:    alternate_T<steps>/                (style A on even DDIM steps, B on odd ones)
            switch_T<percent>/                 (A for the first T% of 50 steps, then B)
            vblend_w<w>/                       (every step: v = (1-w) v_A + w v_B, also the guidance)
@@ -135,8 +136,10 @@ def examples(runner):
         for i, ti in enumerate(ts):
             row_ctx = runner.context(refs[0][1], 1, args.num_inference_steps)
             row_b = runner.context(refs[1][1], 1, args.num_inference_steps)
+            vector = target[i:i + 1] if model.needs_style_vector else None
             cond = StyleTokens(row_ctx.conditioned_style.tokens, row_ctx.conditioned_style.mask,
-                               row_b.conditioned_style.tokens, row_b.conditioned_style.mask, mix=float(ti))
+                               row_b.conditioned_style.tokens, row_b.conditioned_style.mask, mix=float(ti),
+                               vector=vector)
             row_ctx = type(row_ctx)(**{**row_ctx.__dict__, "conditioned_style": cond, "style": target[i:i + 1]})
             z = runner.noise(row_ctx, args.seed)
             generated.append(model.sample(z, row_ctx))
@@ -148,6 +151,17 @@ def examples(runner):
     names = [f"t{ti:.2f}" for ti in ts]
     rows += [{"set": "interp", "sg": runner.base_guidance, **r}
              for r in runner.save(generated, out / "interp", names, styles)]
+    if args.gammas and getattr(model.denoiser, "cross_norm", False):
+        base_gamma = model.denoiser.transformer.cross_norm_gamma
+        for gamma in args.gammas:
+            model.denoiser.set_cross_norm_gamma(gamma)
+            for style, window in refs:
+                ctx = runner.context(window, args.num_samples, args.num_inference_steps)
+                generated = model.sample(runner.noise(ctx, args.seed), ctx)
+                names = [f"{style}_sample{i:02d}" for i in range(args.num_samples)]
+                rows += [{"set": f"gamma{gamma:g}", "sg": runner.base_guidance, **r}
+                         for r in runner.save(generated, out / f"gamma{gamma:g}", names, styles)]
+        model.denoiser.set_cross_norm_gamma(base_gamma)
     write_rows(out / "summary.csv", rows)
     print(f"[saved] {out}")
 
@@ -213,6 +227,8 @@ def main():
     parser.add_argument("--num_inference_steps", type=int, default=50)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--output_dir", required=True)
+    parser.add_argument("--gammas", type=float, nargs="*", default=[],
+                        help="Extra StyleMotif cross-norm gammas (S5 models) for the default references")
     args = parser.parse_args()
     runner = Runner(args)
     (examples if args.mode == "examples" else switch)(runner)

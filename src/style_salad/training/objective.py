@@ -13,6 +13,8 @@ Loss terms (keys of the ``loss`` section in the YAML files):
     conditional_content  (1 - alpha)-weighted content objective (loss-conditional model)
     style_stats          pose statistics of the decoded prediction vs the partner clip
                          (needs model.style_stats_loss)
+    humanml              velocity MSE on the HumanML3D half-batch (S1 mixed training: self-
+                         reconstruction + null-style prior preservation; needs a ``humanml`` section)
 """
 from collections import defaultdict
 
@@ -20,7 +22,7 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-LOSS_TERMS = ("style", "supcon", "conditional_style", "conditional_content", "style_stats")
+LOSS_TERMS = ("style", "supcon", "conditional_style", "conditional_content", "style_stats", "humanml")
 
 
 def velocity_loss(model, outputs):
@@ -64,6 +66,7 @@ class Objective:
         self.config = loss_config
         self.tau = float(tau)
         self.scales = None
+        self.humanml_batches = None  # endless iterator of HumanML3D batches (S1), set by train.py
 
     def raw_terms(self, model, outputs, calibrating=False):
         """{term name: raw loss}, in config order."""
@@ -73,6 +76,10 @@ class Objective:
                 raw[name] = velocity_loss(model, outputs)
             elif name == "supcon":
                 raw[name] = supcon_loss(outputs.style, outputs.style_label, spec["temperature"])
+            elif name == "humanml":
+                if outputs.humanml is None:  # validation runs on 100STYLE only
+                    continue
+                raw[name] = velocity_loss(model, outputs.humanml)
             elif name == "style_stats":
                 if outputs.style_stats is None:
                     raise ValueError("loss.style_stats needs model.style_stats_loss.")
@@ -92,6 +99,10 @@ class Objective:
             total += scaled
         return total, values
 
+    def extra_inputs(self):
+        """Keyword arguments of the training forward pass (the HumanML3D batch for S1)."""
+        return {} if self.humanml_batches is None else {"humanml": next(self.humanml_batches)}
+
     @torch.no_grad()
     def calibrate(self, model, loader, steps, device, autocast):
         """Measure the RMS scales on ``steps`` batches with the model in eval mode."""
@@ -104,7 +115,8 @@ class Objective:
             if i >= steps:
                 break
             with autocast():
-                outputs = model(captions, motions.to(device), num_frames.to(device), style_idxs.to(device))
+                outputs = model(captions, motions.to(device), num_frames.to(device), style_idxs.to(device),
+                                **self.extra_inputs())
                 raw = self.raw_terms(model, outputs, calibrating=True)
                 total = torch.zeros((), device=device)
                 for name, value in raw.items():
